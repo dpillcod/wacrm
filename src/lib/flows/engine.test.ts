@@ -4,6 +4,7 @@ import {
   isHumanRequest,
   isPlainGreeting,
   announcesReceipt,
+  handedToPerson,
   isListApproval,
   looksLikeSeveralItems,
   stripOrderLeadIn,
@@ -801,4 +802,16 @@ describe("isListApproval", () => {
     "%s is not a plain yes",
     (t) => expect(isListApproval(t)).toBe(false),
   );
+});
+
+describe("handedToPerson", () => {
+  const now = Date.parse("2026-11-30T12:00:00Z");
+  const run = (vars: Record<string, unknown>) => ({ vars });
+  it("keeps the bot quiet for half an hour, not for the whole run", () => {
+    expect(handedToPerson(run({ __handed_at: "2026-11-30T11:50:00Z" }), now)).toBe(true);
+    expect(handedToPerson(run({ __handed_at: "2026-11-30T11:20:00Z" }), now)).toBe(false);
+  });
+  it("other alerts (asked for a person, registration stuck) don't silence it", () => {
+    expect(handedToPerson(run({ __trouble_alerts: ["human_request", "registration_stuck"] }), now)).toBe(false);
+  });
 });

@@ -34,6 +34,7 @@
 
 import { supabaseAdmin } from "./admin-client";
 import {
+  botSaidRecently,
   engineSendInteractiveButtons,
   engineSendInteractiveList,
   engineSendCtaUrl,
@@ -1350,6 +1351,12 @@ function interpolateVars(template: string, vars: Record<string, unknown>): strin
 
 /** Send an engine-authored text (not a node's own) and log it; a send
  *  failure is logged, never thrown — these are courtesy replies. */
+/**
+ * Apologies and notices said once per half hour. Never menus, buttons,
+ * questions or answers: asking again must always get a reply.
+ */
+const ONCE_REASONS = new Set(["list_edit_escalated", "waiting_complaint", "list_handed_over", "list_ack_hint", "human_request_alerted"]);
+
 async function sendEngineText(
   db: AdminClient,
   run: FlowRunRow,
@@ -1358,6 +1365,7 @@ async function sendEngineText(
   reason: string,
 ): Promise<void> {
   try {
+    if (ONCE_REASONS.has(reason) && (await botSaidRecently(db, run.conversation_id!, text))) return;
     const { whatsapp_message_id } = await engineSendText({
       accountId: run.account_id,
       userId: run.user_id,
@@ -2484,7 +2492,8 @@ async function handOverUnregisteredList(
   db: AdminClient,
   run: FlowRunRow,
   nodeKey: string,
-  opts: { tellCustomer: boolean },
+  /** attended: a person is already in the chat — keep the list on a card, no WhatsApp alert. */
+  opts: { tellCustomer: boolean; attended?: boolean },
 ): Promise<void> {
   if (!run.contact_id || run.vars.__list_handed_over) return;
   const list = runListText(run);
@@ -2495,7 +2504,9 @@ async function handOverUnregisteredList(
   const phone = c?.phone ? localPhone(c.phone.replace(/^\+/, ""), biz.phoneCountryCode) : "";
   const name = c?.name?.trim() || "Cliente";
   const total = typeof run.vars.order_total === "string" && run.vars.order_total ? `\n💰 Total estimado: $${run.vars.order_total}` : "";
-  const notes = `${list}${total}\n\n⏳ Sin datos de factura todavía (nombre y cédula). Escríbale para confirmar el pedido.`;
+  const notes = opts.attended
+    ? `${list}${total}\n\n🙋 Lista sin confirmar: una persona del equipo entró al chat. Revise ahí los últimos cambios.`
+    : `${list}${total}\n\n⏳ Sin datos de factura todavía (nombre y cédula). Escríbale para confirmar el pedido.`;
   const amount = Number(String(run.vars.order_total ?? "").replace(",", "."));
   const cardId = await upsertOrderCard(db, {
     accountId: run.account_id,
@@ -2503,11 +2514,15 @@ async function handOverUnregisteredList(
     contactId: run.contact_id,
     conversationId: run.conversation_id,
     dealId: typeof run.vars.__deal_id === "string" ? run.vars.__deal_id : null,
-    title: `⏳ Pedido sin datos — ${name}`,
+    title: opts.attended ? `🙋 Lista en atención — ${name}` : `⏳ Pedido sin datos — ${name}`,
     notes,
     value: Number.isFinite(amount) && amount > 0 ? amount : undefined,
   });
   await saveVars(db, run, { ...run.vars, __list_handed_over: true, ...(cardId ? { __deal_id: cardId } : {}) });
+  if (opts.attended) {
+    await logEvent(db, run.id, "node_entered", nodeKey, { reason: "list_kept_for_person", card: cardId });
+    return;
+  }
   await notifyAccountInApp(db, {
     accountId: run.account_id,
     conversationId: run.conversation_id,
@@ -3339,12 +3354,26 @@ const TROUBLE_TEXT: Record<TroubleReason, string> = {
 };
 
 /** Alerts after which the bot stops talking and waits for a person. */
-const HANDOFF_TROUBLE: TroubleReason[] = ["edit_failed", "frustrated", "human_request", "registration_stuck"];
+const HANDOFF_TROUBLE: TroubleReason[] = ["edit_failed", "frustrated"];
+/** …for this long: a customer nobody came for isn't left talking to nobody. */
+const HANDOFF_QUIET_MS = 30 * 60_000;
 
-/** The bot gave this run to a person (see HANDOFF_TROUBLE). */
-function handedToPerson(run: FlowRunRow): boolean {
-  const sent = Array.isArray(run.vars.__trouble_alerts) ? (run.vars.__trouble_alerts as string[]) : [];
-  return sent.some((r) => (HANDOFF_TROUBLE as string[]).includes(r));
+/**
+ * The bot gave this run to a person a moment ago (see HANDOFF_TROUBLE).
+ * Not after "quiero un asesor" or a registration that got stuck: there the
+ * customer can still finish the list or send the missing data.
+ */
+export function handedToPerson(run: Pick<FlowRunRow, "vars">, now: number = Date.now()): boolean {
+  const at = typeof run.vars.__handed_at === "string" ? new Date(run.vars.__handed_at).getTime() : NaN;
+  return Number.isFinite(at) && now - at < HANDOFF_QUIET_MS;
+}
+
+/** A tap on the current step's "✅ Confirmar pedido". */
+async function isConfirmTap(db: AdminClient, run: FlowRunRow, message: ParsedInbound): Promise<boolean> {
+  if (message.kind !== "interactive_reply" || !run.current_node_key) return false;
+  const node = await loadNode(db, run.flow_id, run.current_node_key);
+  const buttons = (node?.config as { buttons?: { reply_id: string; check_duplicates_var?: string }[] } | undefined)?.buttons ?? [];
+  return message.reply_id === "ok" && buttons.some((b) => !!b.check_duplicates_var && b.reply_id === "ok");
 }
 
 /**
@@ -3367,6 +3396,7 @@ async function alertTeamOfTrouble(
   await saveVars(db, run, {
     ...run.vars,
     __trouble_alerts: [...sent, reason],
+    ...(HANDOFF_TROUBLE.includes(reason) ? { __handed_at: new Date().toISOString() } : {}),
     ...(whatsapp ? { __trouble_wa_at: new Date().toISOString() } : {}),
   });
   const biz = await bizOf(db, run.account_id);
@@ -3656,22 +3686,65 @@ async function dispatchInboundToFlowsInner(
       if (cartResult) return cartResult;
     }
 
+    // A message naming a run that's waiting for its customer (web order
+    // reference) claims it, even from a different phone.
+    if (input.message.kind === "text") {
+      const claimed = await claimWaitingRun(db, input);
+      if (claimed) return claimed;
+    }
+
+    // The order summary the web store has the buyer send ("🛒 Nuevo
+    // Pedido … N°: 54376") before the store's own webhook started its
+    // run: the web order's run picks it up when it starts (see
+    // catchUpWaitingRun). Never written down as a WhatsApp list.
+    if (input.message.kind === "text") {
+      const ref = await webOrderReference(db, input.accountId, input.message.text);
+      if (ref) {
+        const own = await loadActiveRunForContact(db, input.accountId, input.contactId);
+        // Their own web order is already waiting for exactly this message
+        // (same phone as the purchase): it continues below. It used to be
+        // ended here as if it were an old chat.
+        if (!own || String(own.vars.order_id ?? "") !== ref) {
+          if (own) await endRun(db, own.id, "timed_out", "superseded_by_web_order");
+          scheduleWebOrderCheck(db, input, ref);
+          return { consumed: true, outcome: "no_match" };
+        }
+      }
+    }
+
+    // "Hola, pedí un técnico en la web (SW-0007)" + the form's summary:
+    // confirm, ask only for the photo, and pass it to the team.
+    if (input.message.kind === "text" && parseWebServiceRequest(input.message.text)) {
+      const web = await startWebServiceRequest(db, input);
+      if (web) return web;
+    }
+
     // A person from the team is in this chat (wrote within humanPause):
     // the bot steps aside COMPLETELY — no order steps, no questions, no
     // AI (Nov 29: "Disculpe la confusión" 15 times over the staff, "ya
-    // apague esa IA"). An open run ends, and its nudges with it; the list
-    // stays in the chat for the person. If the customer then waits
+    // apague esa IA"). An open run ends, and its nudges with it; its
+    // list goes on a card for the person. If the customer then waits
     // unanswered, the TEAM is alerted (watchCustomerWaiting). "menú"
     // still brings the bot back.
     if (!(input.message.kind === "text" && isMenuCommand(input.message.text))) {
       const human = await loadHumanState(db, input.accountId, input.conversationId);
-      if (human.attending) {
-        const open = await loadActiveRunForContact(db, input.accountId, input.contactId);
+      const open = human.attending ? await loadActiveRunForContact(db, input.accountId, input.contactId) : null;
+      // Not for a web order's own run (the store's "Recibimos tu pedido"
+      // notice comes before the buyer writes), nor for a tap on "Confirmar
+      // pedido": the customer asked for exactly that.
+      const keepsGoing = !!open && (!!open.vars.order_id || (await isConfirmTap(db, open, input.message)));
+      if (human.attending && !keepsGoing) {
         if (open) {
           const node = open.current_node_key ? await loadNode(db, open.flow_id, open.current_node_key) : null;
           const silentWait =
             node?.node_type === "collect_input" && (node.config as unknown as CollectInputNodeConfig).silent === true;
-          if (!silentWait) await endRun(db, open.id, "timed_out", "person_attending");
+          if (!silentWait) {
+            // What they had written down isn't lost: it goes on a card.
+            await handOverUnregisteredList(db, open, open.current_node_key ?? "", { tellCustomer: false, attended: true }).catch((err) =>
+              console.error("[flows] keeping the list failed:", err),
+            );
+            await endRun(db, open.id, "timed_out", "person_attending");
+          }
         }
         const said =
           input.message.kind === "text" ? input.message.text : input.message.kind === "image" ? "📷 (foto)" : "(mensaje)";
@@ -3702,38 +3775,10 @@ async function dispatchInboundToFlowsInner(
       }
     }
 
-    // A message naming a run that's waiting for its customer (web order
-    // reference) claims it, even from a different phone.
-    if (input.message.kind === "text") {
-      const claimed = await claimWaitingRun(db, input);
-      if (claimed) return claimed;
-    }
-
-    // The order summary the web store has the buyer send ("🛒 Nuevo
-    // Pedido … N°: 54376") before the store's own webhook started its
-    // run: the web order's run picks it up when it starts (see
-    // catchUpWaitingRun). Never written down as a WhatsApp list.
-    if (input.message.kind === "text") {
-      const ref = await webOrderReference(db, input.accountId, input.message.text);
-      if (ref) {
-        const own = await loadActiveRunForContact(db, input.accountId, input.contactId);
-        if (own) await endRun(db, own.id, "timed_out", "superseded_by_web_order");
-        scheduleWebOrderCheck(db, input, ref);
-        return { consumed: true, outcome: "no_match" };
-      }
-    }
-
     // "¿Dónde está mi pedido?" — answered from the order board.
     if (input.message.kind === "text" && isOrderStatusQuestion(input.message.text)) {
       const answered = await answerOrderStatusQuestion(db, input);
       if (answered) return answered;
-    }
-
-    // "Hola, pedí un técnico en la web (SW-0007)" + the form's summary:
-    // confirm, ask only for the photo, and pass it to the team.
-    if (input.message.kind === "text" && parseWebServiceRequest(input.message.text)) {
-      const web = await startWebServiceRequest(db, input);
-      if (web) return web;
     }
 
     const activeRun = await loadActiveRunForContact(
@@ -4841,7 +4886,10 @@ async function runNodeSideEffects(
     // Two answers that still aren't the data, with a list ready: asking a
     // third time is the bot being rigid. The list goes to the team and the
     // data stays a favor ("cuando pueda").
-    const handOver = !parsed.ok && !refused && rounds >= 1 && !run.vars.__list_handed_over && runHoldsList(run);
+    // Half the data (the name first, then the ID number) or a mistyped ID
+    // number is someone answering: they get one more turn.
+    const partial = !parsed.ok && (parsed.problem === "id" || parsed.missing.length < (emailRequired ? 3 : 2));
+    const handOver = !parsed.ok && !refused && rounds >= (partial ? 2 : 1) && !run.vars.__list_handed_over && runHoldsList(run);
     if (handOver) vars.profile_problem = listHandedOverText(biz, foreign);
     // Typed data that isn't complete stays, so the next message adds to
     // it (minus a wrong ID number, to be typed again); otherwise the raw
@@ -6491,7 +6539,8 @@ async function captureTextIntoVar(
   });
   // "200 sacos de cemento" (Nov 12: answered 6 hours later): a big sale
   // tells the team now, not after the customer registers and confirms.
-  const big = args.append ? bigQuantityLine(captured) : null;
+  // (An ID or phone number typed on its own isn't a quantity.)
+  const big = args.append && !/^[\d\s.-]{8,}$/.test(captured.trim()) ? bigQuantityLine(captured) : null;
   if (big) await alertTeamOfTrouble(db, run, "big_order", big);
   return args.next_node_key;
 }
@@ -6940,7 +6989,16 @@ async function handleReplyForActiveRun(
     // "Siii", "sí por favor", "así está bien" in front of the list (Nov 29:
     // "Disculpe, no logré aplicar ese cambio"): that's a yes — send it,
     // like a person would, instead of asking to tap a button.
-    if (confirmButton && isListApproval(message.text)) {
+    if (
+      confirmButton &&
+      // A "sí" to another question (duplicates, a line, a product offered) isn't this one.
+      !run.vars.__pending_list_answer &&
+      !run.vars.__pending_line_edit &&
+      !run.vars.__pending_clarification &&
+      !run.vars.__offered_product &&
+      !run.vars.__edit_failures &&
+      isListApproval(message.text)
+    ) {
       return handleReplyForActiveRun(
         db,
         run,
