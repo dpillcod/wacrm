@@ -7,11 +7,10 @@ const msg = (sender_type: string, min: number): PauseMessage => ({ sender_type, 
 const now = (min: number) => T0 + min * 60_000;
 
 describe("human pause", () => {
-  it("only a reply to the customer counts, not the team writing first", () => {
-    // The cashier's "¡Gracias por preferirnos!", then the receipt photo.
-    const cashier = [msg("agent", 0), msg("customer", 1)];
-    expect(lastHumanReplyAt(cashier)).toBeNull();
-    expect(humanStateOf(cashier, now(2), 25, false)).toEqual({ attending: false, welcomeBack: false });
+  it("the team writing first counts too (a delivery driver the staff wrote to)", () => {
+    const driver = [msg("agent", 0), msg("customer", 1)];
+    expect(lastHumanReplyAt(driver)).toBe(T0);
+    expect(humanStateOf(driver, now(2), 25, false).attending).toBe(true);
   });
 
   it("a person who answered keeps the bot quiet for the pause, then it's over", () => {
@@ -32,8 +31,8 @@ describe("human pause", () => {
     expect(humanStateOf(old, now(13 * 60), 25, false).welcomeBack).toBe(false);
   });
 
-  it("a reply hours after the customer's last message isn't attending them", () => {
+  it("the pause runs from the latest team message", () => {
     const late = [msg("customer", 0), msg("agent", 4 * 60)];
-    expect(lastHumanReplyAt(late)).toBeNull();
+    expect(humanStateOf(late, now(4 * 60 + 10), 25, false).attending).toBe(true);
   });
 });

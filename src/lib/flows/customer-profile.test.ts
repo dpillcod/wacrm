@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  friendlyFirstName,
+  pickName,
   billingLine,
   FINAL_CONSUMER,
   greetingName,
@@ -155,5 +157,24 @@ describe("real names that look like words (2026-10-21)", () => {
   it("nothing written: asks for name and ID only when email is optional", () => {
     const p = parseCustomerProfile({ text: "" }, "593", false);
     expect(!p.ok && profileProblemText(p, false)).toContain("nombre completo y su cédula");
+  });
+});
+
+describe("friendlyFirstName", () => {
+  it.each([
+    ["Lucía", "Lucía"],
+    ["Ana_", "Ana"],
+    ["Pedro Ruiz Cliente", "Pedro"],
+    ["MARÍA belén", "María"],
+  ])("greets %s as %s", (raw, want) => expect(friendlyFirstName(raw, "Mi Tienda")).toBe(want));
+  it.each(["Ya Pues Gracias", "Mi Tienda | Supermercado y Ferretería", "Unsupported Message Type Unsupported", "AB1234", "X9", ".", "⚜️ 𝓙𝓾𝓪𝓷 ⚜️", ":)", "Ok"])(
+    "no name for %s",
+    (raw) => expect(friendlyFirstName(raw, "Mi Tienda")).toBe(""),
+  );
+});
+
+describe("pickName after the ID number", () => {
+  it("takes the name written right after the number, not a later 'Ya pues gracias'", () => {
+    expect(pickName(["0102030405", "Rosa Elena Vega Mora", "Ya pues gracias"])).toBe("Rosa Elena Vega Mora");
   });
 });

@@ -24,6 +24,32 @@ import {
 import { supabaseAdmin } from './admin-client'
 import { TEMPLATES_DISABLED_MESSAGE, templatesAllowed } from '@/lib/business/settings'
 
+/**
+ * The bot never says the same thing twice in a row (Nov 29: "Disculpe la
+ * confusión 🙏…" 15 times, the same list 5 times — "ya cae mal"). Text
+ * the bot already sent to this chat within the window is skipped: the
+ * send returns an empty id and nothing reaches WhatsApp.
+ */
+const REPEAT_WINDOW_MS = 30 * 60_000
+
+export async function botSaidRecently(
+  db: ReturnType<typeof supabaseAdmin>,
+  conversationId: string,
+  text: string | null | undefined,
+): Promise<boolean> {
+  const said = (text ?? '').trim()
+  if (!said) return false
+  const { data } = await db
+    .from('messages')
+    .select('content_text')
+    .eq('conversation_id', conversationId)
+    .eq('sender_type', 'bot')
+    .gte('created_at', new Date(Date.now() - REPEAT_WINDOW_MS).toISOString())
+    .order('created_at', { ascending: false })
+    .limit(20)
+  return ((data ?? []) as { content_text: string | null }[]).some((m) => (m.content_text ?? '').trim() === said)
+}
+
 // ------------------------------------------------------------
 // Flows-side Meta sender (interactive variants).
 //
@@ -73,6 +99,7 @@ export async function engineSendText(
   args: SendTextEngineArgs,
 ): Promise<{ whatsapp_message_id: string }> {
   const db = supabaseAdmin()
+  if (await botSaidRecently(db, args.conversationId, args.text)) return { whatsapp_message_id: '' }
 
   const { data: contact, error: contactErr } = await db
     .from('contacts')
@@ -543,6 +570,7 @@ export async function engineSendCtaUrl(
   args: SendCtaUrlEngineArgs,
 ): Promise<{ whatsapp_message_id: string }> {
   const db = supabaseAdmin()
+  if (await botSaidRecently(db, args.conversationId, args.bodyText)) return { whatsapp_message_id: '' }
 
   const { data: contact, error: contactErr } = await db
     .from('contacts')
@@ -903,6 +931,7 @@ async function sendInteractiveViaMeta(
   input: SendInput,
 ): Promise<{ whatsapp_message_id: string }> {
   const db = supabaseAdmin()
+  if (await botSaidRecently(db, input.conversationId, input.bodyText)) return { whatsapp_message_id: '' }
 
   // Scope the contact + whatsapp_config lookups by account_id —
   // same defense-in-depth rationale as automations/meta-send.ts.

@@ -7,10 +7,12 @@
  * every customer who pays by transfer. Muting the bot for hours after
  * any of those left customers with nobody answering later. So:
  *
- * - Only a REPLY counts: a team message sent after the customer wrote
- *   (within REPLY_LOOKBACK_MS). The team writing first doesn't mute.
- * - The pause lasts `humanPause.minutes` (Mi negocio) after that reply;
- *   a closed conversation ends it right away.
+ * - ANY team message counts (Nov 29: the bot talked over the staff while
+ *   they served customers — and over the delivery drivers the staff wrote
+ *   to first). The cashier no longer opens chats from the phone (Nov 25
+ *   restriction), so a team message means a person is in the chat.
+ * - The pause lasts `humanPause.minutes` (Mi negocio) after the latest
+ *   team message; a closed conversation ends it right away.
  * - Afterwards a greeting gets `texts.welcomeBack`, not the whole menu.
  * - The customer writes during the pause and nobody answers: alert the
  *   team after `waitAlertMinutes`, tell the customer after twice that.
@@ -24,7 +26,7 @@ import { localPhone } from "../whatsapp/phone-utils";
 import { engineSendText } from "./meta-send";
 import { isWithinBusinessHours } from "./store-policy";
 
-/** A team message answers the customer when they wrote this shortly before it. */
+/** How far back the chat is read. */
 const REPLY_LOOKBACK_MS = 3 * 3_600_000;
 /** How long after a person attended a greeting still gets the short "welcome back". */
 const WELCOME_BACK_WITHIN_MS = 12 * 3_600_000;
@@ -34,15 +36,10 @@ export interface PauseMessage {
   created_at: string;
 }
 
-/** The latest team message that answered something the customer wrote (ms), or null. Oldest-first input. */
+/** The latest team message in the chat (ms), or null. Oldest-first input. */
 export function lastHumanReplyAt(messages: PauseMessage[]): number | null {
-  let lastCustomer = -Infinity;
   let reply: number | null = null;
-  for (const m of messages) {
-    const at = new Date(m.created_at).getTime();
-    if (m.sender_type === "customer") lastCustomer = at;
-    else if (m.sender_type === "agent" && at - lastCustomer <= REPLY_LOOKBACK_MS) reply = at;
-  }
+  for (const m of messages) if (m.sender_type === "agent") reply = new Date(m.created_at).getTime();
   return reply;
 }
 

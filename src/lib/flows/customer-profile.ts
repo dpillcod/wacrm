@@ -103,7 +103,10 @@ const NOT_NAME_WORDS = new Set(
     "es esta este esto estoy voy va vamos ir pasar viendo ver tienda tiene tienen tengo hay quiero quisiera " +
     "necesito deseo puede pueden podria favor gracias perdon disculpe hola buenos buenas dias tardes noches " +
     "cuanto cuanta sale precio solo nomas menos paquete paquetes funda fundas litro litros kilo libra " +
-    "no si ok listo perfecto").split(" "),
+    "no si ok listo perfecto " +
+    // "Ya pues gracias" (Nov 29) was taken for a name.
+    "ya ese esa eso porfa porfis pues vale dale entonces nada veci vecino vecina amigo amiga senor senora " +
+    "senorita joven pago efectivo transferencia domicilio envio pedido pronto apurada apurado rapido").split(" "),
   // ("Cuesta", "Paso", "Bueno", "Claro", "Mas" are also surnames: not here.)
 );
 // Particles that are fine INSIDE a name ("María de los Ángeles", "Juan del Pozo").
@@ -133,7 +136,12 @@ export function pickName(lines: string[]): string {
   const candidates = withoutIds
     .map((l, i) => ({ i, raw: l.replace(ID_ALL, " ").trim() }))
     .filter((c) => looksLikePersonName(c.raw));
-  const nextToId = [...candidates].reverse().find((c) => hasId[c.i] || hasId[c.i + 1]);
+  // Same line, the line before the number, or right after it ("0102030405⏎Rosa Elena…").
+  const rev = [...candidates].reverse();
+  const nextToId =
+    rev.find((c) => hasId[c.i] || hasId[c.i + 1]) ??
+    // The number alone on the line before ("0102030405⏎Rosa Elena…").
+    rev.find((c) => hasId[c.i - 1] && !/\p{L}/u.test(withoutIds[c.i - 1].replace(ID_ALL, "")));
   const chosen = nextToId ?? candidates.at(-1);
   return chosen ? tidyName(chosen.raw) : "";
 }
@@ -206,6 +214,23 @@ export function profileProblemText(p: Exclude<ProfileParse, { ok: true }>, email
   const parts = p.missing.map((m) => PART_NAMES[m]);
   const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} y ${parts.at(-1)}` : parts[0];
   return `Gracias 🙂 Me falta ${list}.`;
+}
+
+/**
+ * The first name to greet a contact with, from their WhatsApp name — or ""
+ * when it doesn't look like a person's name (Nov 29: "¡Listo Ya!" for a contact called like that,
+ * "¡Buenos días <shop name>!", "AB1234", "Unsupported", fancy letters).
+ */
+export function friendlyFirstName(raw: string | null | undefined, businessName = ""): string {
+  const full = (raw ?? "").trim();
+  if (!full || /unsupported|whatsapp|ferreter[ií]a|tienda/i.test(full)) return "";
+  if (/\d/.test(full.split(/\s+/)[0])) return "";
+  const first = full.split(/\s+/)[0].replace(/^[^\p{L}]+|[^\p{L}]+$/gu, "");
+  if (!/^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ'-]{2,15}$/.test(first)) return "";
+  const word = plain(first);
+  if (NOT_NAME_WORDS.has(word)) return "";
+  if (businessName && plain(businessName).split(/\s+/).includes(word)) return "";
+  return first[0].toUpperCase() + first.slice(1).toLowerCase();
 }
 
 /** "Juan Carlos Pérez López" → "Juan Carlos"; "Ana Pérez" → "Ana". */

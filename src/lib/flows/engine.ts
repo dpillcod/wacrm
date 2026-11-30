@@ -96,6 +96,7 @@ import {
 import {
   billingLine,
   FINAL_CONSUMER,
+  friendlyFirstName,
   greetingName,
   isFinalConsumer,
   isRefusal,
@@ -333,6 +334,15 @@ export function announcesReceipt(text: string): boolean {
   if (t.split(" ").filter(Boolean).length > 14) return false;
   return /\b(comprobante|voucher|deposito)\b/.test(t) ||
     /\b(envio|envie|mando|adjunto|paso|hice|realice)\b.*\b(transferencia|pago)\b/.test(t);
+}
+
+/** "Siii", "sí por favor", "así está bien", "todo bien", "ok gracias": a yes to the list shown. */
+export function isListApproval(text: string): boolean {
+  const t = normalizeForMatch(text).replace(/\b(si+|sip)\b/g, "si").trim();
+  if (!t || t.split(" ").length > 6) return false;
+  return /^(si|ok|okey|okay|oki|vale|dale|listo|perfecto|correcto|exacto|eso|claro|de acuerdo)( (si|por ?favor|porfa|porfis|gracias|veci|esta bien|todo bien|asi esta bien|eso es|enviel[oa]|mandel[oa]|confirmo))*$/.test(t) ||
+    /^(asi|todo|ya|esta) (esta )?(bien|correcto|perfecto)( (gracias|veci|por ?favor))*$/.test(t) ||
+    /^(confirmo|confirmado|enviel[oa]|mandel[oa]|envie nomas|mande nomas)( (por ?favor|porfa|gracias|veci))*$/.test(t);
 }
 
 const ACK_ONLY = new Set([
@@ -2416,6 +2426,7 @@ async function sendRecovery(db: AdminClient, runId: string, nodeKey: string): Pr
   // The team already has the list (see handOverUnregisteredList).
   if (run.vars.__list_handed_over) return;
   const biz = await bizOf(db, run.account_id);
+  if (!biz.texts.recoveryReminder.trim()) return;
   if (!isWithinBusinessHours(biz) || !runHoldsList(run)) return;
   if (await personIsOnIt(db, run)) return;
   const list = Object.entries(run.vars).find(([k, v]) => k.endsWith("_numbered") && typeof v === "string" && v.trim());
@@ -2900,9 +2911,10 @@ async function customerStartVars(
   try {
     const { data: contactRow } = await db.from("contacts").select("name").eq("id", contactId).maybeSingle();
     const rawName = (contactRow as { name?: string | null } | null)?.name;
-    // A WhatsApp name like "." or "😊" isn't a name: "¡Hola!" instead of "¡Hola .!".
-    const first = typeof rawName === "string" ? rawName.trim().split(/\s+/)[0] : "";
-    if (/\p{L}/u.test(first)) contactName = ` ${first}`;
+    // A WhatsApp name like ".", "AB1234", "Ya Pues Gracias" or the shop's own
+    // name isn't a name to greet with: "¡Hola!" instead.
+    const first = friendlyFirstName(rawName, (await bizOf(db, accountId)).name);
+    if (first) contactName = ` ${first}`;
   } catch (err) {
     console.error("[flows] contact name lookup failed:", err);
   }
@@ -3326,6 +3338,15 @@ const TROUBLE_TEXT: Record<TroubleReason, string> = {
   photo_request: "el cliente pide fotos de los modelos que tenemos",
 };
 
+/** Alerts after which the bot stops talking and waits for a person. */
+const HANDOFF_TROUBLE: TroubleReason[] = ["edit_failed", "frustrated", "human_request", "registration_stuck"];
+
+/** The bot gave this run to a person (see HANDOFF_TROUBLE). */
+function handedToPerson(run: FlowRunRow): boolean {
+  const sent = Array.isArray(run.vars.__trouble_alerts) ? (run.vars.__trouble_alerts as string[]) : [];
+  return sent.some((r) => (HANDOFF_TROUBLE as string[]).includes(r));
+}
+
 /**
  * A conversation going wrong: tell the team right away (CRM + WhatsApp
  * to staff on shift) so a person steps in before the sale is lost. Once
@@ -3635,6 +3656,38 @@ async function dispatchInboundToFlowsInner(
       if (cartResult) return cartResult;
     }
 
+    // A person from the team is in this chat (wrote within humanPause):
+    // the bot steps aside COMPLETELY — no order steps, no questions, no
+    // AI (Nov 29: "Disculpe la confusión" 15 times over the staff, "ya
+    // apague esa IA"). An open run ends, and its nudges with it; the list
+    // stays in the chat for the person. If the customer then waits
+    // unanswered, the TEAM is alerted (watchCustomerWaiting). "menú"
+    // still brings the bot back.
+    if (!(input.message.kind === "text" && isMenuCommand(input.message.text))) {
+      const human = await loadHumanState(db, input.accountId, input.conversationId);
+      if (human.attending) {
+        const open = await loadActiveRunForContact(db, input.accountId, input.contactId);
+        if (open) {
+          const node = open.current_node_key ? await loadNode(db, open.flow_id, open.current_node_key) : null;
+          const silentWait =
+            node?.node_type === "collect_input" && (node.config as unknown as CollectInputNodeConfig).silent === true;
+          if (!silentWait) await endRun(db, open.id, "timed_out", "person_attending");
+        }
+        const said =
+          input.message.kind === "text" ? input.message.text : input.message.kind === "image" ? "📷 (foto)" : "(mensaje)";
+        // "Gracias", "ok", "👍": the conversation is winding down — nobody to chase.
+        if (input.message.kind === "text" && isAckOnly(input.message.text)) return { consumed: false, outcome: "no_match" };
+        await watchCustomerWaiting(db, {
+          accountId: input.accountId,
+          userId: input.userId,
+          conversationId: input.conversationId,
+          contactId: input.contactId,
+          said,
+        }).catch((err) => console.error("[flows] waiting watch failed:", err));
+        return { consumed: false, outcome: "no_match" };
+      }
+    }
+
     // "Llámenme" / "¿me pueden llamar?": urgent alert to the team — unless
     // the bot is waiting for typed input (a complaint can say "llámenme").
     if (input.message.kind === "text" && isCallRequest(input.message.text)) {
@@ -3705,6 +3758,21 @@ async function dispatchInboundToFlowsInner(
           flow_run_id: activeRun.id,
           outcome: "duplicate_inbound_ignored",
         };
+      }
+
+      // The bot already passed this customer to a person (it couldn't
+      // fix the list, they asked for someone, they're annoyed) and the
+      // team hasn't written yet: the bot keeps quiet — the alert went,
+      // and the cron chases the team (⏰ / 🔴). "Veci", "¿hola?" still
+      // re-alert below; buttons and "menú" still work.
+      if (
+        input.message.kind === "text" &&
+        !isMenuCommand(input.message.text) &&
+        !isPlainGreeting(input.message.text) &&
+        !isHelpNudge(input.message.text) &&
+        handedToPerson(activeRun)
+      ) {
+        return { consumed: true, flow_run_id: activeRun.id, outcome: "no_match" };
       }
 
       // "Hola, quiero hacer un pedido RAPIDITO" while an old run waits
@@ -4511,21 +4579,21 @@ async function handleListEditing(
     instruction: text,
   });
   if (!edited) {
-    // Second miss in a row: a person takes it from here.
+    // Not understood: a person takes it from here at once — the team is
+    // alerted, the customer hears it ONCE, and the bot then keeps quiet
+    // (Nov 29: "Disculpe la confusión" 15 times; "ya apague esa IA").
     const failures = (Number(run.vars.__edit_failures) || 0) + 1;
     await saveVars(db, run, { ...run.vars, __edit_failures: failures });
-    if (failures >= 2) {
+    await alertTeamOfTrouble(db, run, "edit_failed", text);
+    if (failures === 1) {
       await sendEngineText(
         db,
         run,
         node.node_key,
-        "Disculpe la confusión 🙏 Ya le pedí a una persona de nuestro equipo que revise su lista y le escriba por aquí.",
+        "Listo 🙂 Le paso esto a mi compañero para que lo revise con usted.",
         "list_edit_escalated",
       );
-      await alertTeamOfTrouble(db, run, "edit_failed", text);
-      return stay;
     }
-    await sendEngineText(db, run, node.node_key, (await bizOf(db, run.account_id)).texts.editFailed, "list_edit_failed");
     return stay;
   }
   if (run.vars.__edit_failures) {
@@ -4773,7 +4841,7 @@ async function runNodeSideEffects(
     // Two answers that still aren't the data, with a list ready: asking a
     // third time is the bot being rigid. The list goes to the team and the
     // data stays a favor ("cuando pueda").
-    const handOver = !parsed.ok && !refused && rounds >= 2 && !run.vars.__list_handed_over && runHoldsList(run);
+    const handOver = !parsed.ok && !refused && rounds >= 1 && !run.vars.__list_handed_over && runHoldsList(run);
     if (handOver) vars.profile_problem = listHandedOverText(biz, foreign);
     // Typed data that isn't complete stays, so the next message adds to
     // it (minus a wrong ID number, to be typed again); otherwise the raw
@@ -6094,8 +6162,15 @@ async function sendIdleNudge(
   // Picking products in the catalog (a cart in progress): not idle — the
   // cart has its own reminder.
   if (freshRun.contact_id && (await loadCart(db, freshRun.account_id, freshRun.contact_id).catch(() => null))) return;
-  await saveVars(db, freshRun, { ...freshRun.vars, __idle_nudged: true });
   const texts = (await bizOf(db, freshRun.account_id)).texts;
+  // Reminders off (texts empty — Nov 29: "¿Seguimos con su pedido?" felt
+  // pushy): the customer hears nothing; a list they left goes to the team
+  // so a person can follow up the way a shopkeeper would.
+  if (!(holdsList ? texts.idleNudge : texts.idleNudgeGeneral).trim()) {
+    if (holdsList) await handOverUnregisteredList(db, freshRun, expectedNodeKey, { tellCustomer: false });
+    return;
+  }
+  await saveVars(db, freshRun, { ...freshRun.vars, __idle_nudged: true });
   // A list left half-way gets one more chance two hours later.
   if (holdsList) scheduleRecovery(db, runId, expectedNodeKey);
   try {
@@ -6855,6 +6930,17 @@ async function handleReplyForActiveRun(
           : "💲 Con gusto: le envío su pedido a nuestro equipo para que le confirme disponibilidad y precio 🙂",
         quoteOnly ? "quote_sends_order" : "price_sends_order",
       );
+      return handleReplyForActiveRun(
+        db,
+        run,
+        { kind: "interactive_reply", reply_id: confirmButton.reply_id, reply_title: confirmButton.title, meta_message_id: `${message.meta_message_id}#confirm` },
+        nodes,
+      );
+    }
+    // "Siii", "sí por favor", "así está bien" in front of the list (Nov 29:
+    // "Disculpe, no logré aplicar ese cambio"): that's a yes — send it,
+    // like a person would, instead of asking to tap a button.
+    if (confirmButton && isListApproval(message.text)) {
       return handleReplyForActiveRun(
         db,
         run,

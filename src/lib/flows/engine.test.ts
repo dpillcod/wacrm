@@ -4,6 +4,7 @@ import {
   isHumanRequest,
   isPlainGreeting,
   announcesReceipt,
+  isListApproval,
   looksLikeSeveralItems,
   stripOrderLeadIn,
   optionByText,
@@ -789,4 +790,15 @@ describe("announcesReceipt", () => {
   it.each(["Quisiera 2 panes", "¿Aceptan pago con tarjeta?", "Hola"])("%s is not a receipt", (t) => {
     expect(announcesReceipt(t)).toBe(false);
   });
+});
+
+describe("isListApproval", () => {
+  it.each(["Siii", "Si porfavor", "sí, así está bien", "ok gracias", "Todo bien", "Confirmo", "Así está bien veci", "listo"])(
+    "%s says yes to the list",
+    (t) => expect(isListApproval(t)).toBe(true),
+  );
+  it.each(["Si pero quite el arroz", "ya dame 2 fundas de esas entonces", "¿y el precio?", "Me puede contestar alguien"])(
+    "%s is not a plain yes",
+    (t) => expect(isListApproval(t)).toBe(false),
+  );
 });
