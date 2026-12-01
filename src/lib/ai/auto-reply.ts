@@ -13,7 +13,9 @@ import { campaignsForAi } from '../business/menu-promos'
 import { localDate } from '../business/seasonal-replies'
 import { logAiUsage } from './usage'
 import { latestUserMessage } from './query'
-import { engineSendText, engineSendProduct, engineSendProductList } from '@/lib/flows/meta-send'
+import { botSaidRecently, engineSendText, engineSendProduct, engineSendProductList } from '@/lib/flows/meta-send'
+import { alertPromisedPerson, keepWaitingText, loadOpenPromise, promisesPerson, withoutFiller, withoutPromise } from '@/lib/flows/person-promise'
+import { isAckText } from '@/lib/flows/ack-words'
 import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
 import { humanIsAttending } from '@/lib/flows/human-pause'
 
@@ -26,7 +28,7 @@ import { humanIsAttending } from '@/lib/flows/human-pause'
  * this fork's canned strings are for one specific Spanish-speaking
  * account (see cross-sell.ts's suggestions), not a generic default.
  */
-const HANDOFF_ACK_MESSAGE = 'Un momento por favor, en breve un encargado le va a ayudar 🙂'
+const HANDOFF_ACK_MESSAGE = 'Un momento, ya le aviso a un compañero para que le ayude 🙂'
 
 /** How long to wait for a follow-up message before sending an answer. */
 const NEWER_MESSAGE_WAIT_MS = 2_500
@@ -47,6 +49,31 @@ async function latestCustomerMessageId(
     return ((data as { id: string }[] | null) ?? [])[0]?.id ?? null
   } catch {
     return null // best-effort: without it, the reply just goes out
+  }
+}
+
+/** What the customer last wrote ("" when it can't be read — best-effort). */
+async function latestCustomerText(db: ReturnType<typeof supabaseAdmin>, conversationId: string): Promise<string> {
+  try {
+    const { data } = await db
+      .from('messages')
+      .select('content_text')
+      .eq('conversation_id', conversationId)
+      .eq('sender_type', 'customer')
+      .order('created_at', { ascending: false })
+      .limit(1)
+    return ((data as { content_text: string | null }[] | null) ?? [])[0]?.content_text ?? ''
+  } catch {
+    return ''
+  }
+}
+
+/** When a person was promised and hasn't written yet (best-effort). */
+async function openPromise(db: ReturnType<typeof supabaseAdmin>, conversationId: string): Promise<number | null> {
+  try {
+    return await loadOpenPromise(db, conversationId)
+  } catch {
+    return null
   }
 }
 
@@ -83,6 +110,12 @@ async function handOffToHuman(
     // conversation still needs to reach a human either way.
     console.error('[ai auto-reply] handoff ack send failed:', err)
   }
+
+  // "Ya le aviso a un compañero" is a promise: tell the team
+  // now, not only whoever opens the inbox.
+  await alertPromisedPerson(db, { accountId, conversationId, contactId, said: summary }).catch((err) =>
+    console.error('[ai auto-reply] team alert failed:', err),
+  )
 
   const update: Record<string, unknown> = {
     ai_autoreply_disabled: true,
@@ -187,6 +220,15 @@ export async function dispatchInboundToAiReply(
       console.log('[ai auto-reply] skipped: a team member replied recently')
       return
     }
+    // A person was already promised and hasn't written yet: "gracias" and
+    // "ok" need no answer.
+    const promisedAt = await openPromise(db, conversationId)
+    const said = await latestCustomerText(db, conversationId)
+    if (promisedAt !== null && isAckText(said)) {
+      console.log('[ai auto-reply] skipped: an acknowledgement while a person is on the way')
+      return
+    }
+
     // Cheap early-out; the authoritative cap check is the atomic claim
     // below (this read can race a concurrent inbound). Reaching the cap
     // now hands off to a human instead of going silent — a customer who
@@ -269,6 +311,7 @@ export async function dispatchInboundToAiReply(
         ? `Información oficial del negocio para responder a los clientes (si algo no está aquí ni arriba, no lo inventes). Trata SIEMPRE al cliente de "usted" (nunca de "tú"). Formato de WhatsApp: negritas con UN solo asterisco (*así*), sin títulos ni ** dobles:\n${customerInfo}`
         : '',
       'Si el cliente escribe en inglés u otro idioma, responde en ese idioma.',
+      'Estilo (manda sobre todo lo anterior): como una persona que atiende en el mostrador. Ve directo a lo que preguntó, en 1 frase corta (2 como máximo), sin "Perfecto", "Entiendo" ni repetir lo que el cliente dijo, y siempre de "usted". Como mucho UNA pregunta, solo si hace falta; nunca "¿necesita algo más?". No saludes si ya se saludó, no repitas algo que ya dijiste y no preguntes algo que el cliente ya respondió. Si no entiendes una palabra o no tienes el dato, di que un compañero le ayuda.',
       campaignsForAi(biz.menuPromos, biz.seasonalReplies, localDate(biz.utcOffsetHours)),
     ]
       .filter(Boolean)
@@ -280,7 +323,7 @@ export async function dispatchInboundToAiReply(
       systemPrompt: groundedPrompt,
       messages,
     })
-    let text = generatedText
+    let text = generatedText ? withoutFiller(generatedText) : generatedText
     console.log('[ai auto-reply] provider responded', { handoff, textLength: text?.length ?? 0 })
 
     // Record token spend on the account's BYO key. Fire-and-forget so it
@@ -334,6 +377,24 @@ export async function dispatchInboundToAiReply(
     if (answering && (await latestCustomerMessageId(db, conversationId)) !== answering) {
       console.log('[ai auto-reply] skipped: the customer wrote again; that message gets the reply')
       return
+    }
+
+    // The reply promises a person: the team is told every time (Nov 30:
+    // "déjeme llamar a alguien del equipo", and nobody was). Already
+    // promised and still waiting: never the same promise again — one
+    // short line at most, and the alert goes out again.
+    if (promisesPerson(text)) {
+      await alertPromisedPerson(db, { accountId, conversationId, contactId, said })
+      const rest = withoutPromise(text)
+      if (promisedAt !== null && rest) {
+        text = rest
+      } else if (promisedAt !== null) {
+        const waiting = keepWaitingText(promisedAt)
+        if (!(await botSaidRecently(db, conversationId, waiting))) {
+          await engineSendText({ accountId, userId: configOwnerUserId, conversationId, contactId, text: waiting })
+        }
+        return
+      }
     }
 
     // Atomically claim a reply slot: the cap check + increment happen in

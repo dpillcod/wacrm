@@ -122,3 +122,13 @@ describe("lines that aren't products", () => {
     expect(parseReviewResponse('{"lines":["2 panes"],"question":null}', 2)).toBeNull();
   });
 });
+
+describe("liquor found by its brand", () => {
+  const raw = '{"lines": ["1 arroz", "50 Marca X"], "question": null, "search": ["", ""], "liquor": [2]}';
+  it("leaves those lines out when the business blocks liquor", () => {
+    expect(parseReviewResponse(raw, 2, true)).toMatchObject({ lines: ["1 arroz"], liquor: true });
+  });
+  it("keeps them otherwise", () => {
+    expect(parseReviewResponse(raw, 2)).toMatchObject({ lines: ["1 arroz", "50 Marca X"] });
+  });
+});

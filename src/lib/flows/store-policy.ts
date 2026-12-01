@@ -105,9 +105,12 @@ export function normalizeForMatch(text: string): string {
     .trim();
 }
 
-/** Whole-word, accent-insensitive match against the blocked terms. */
+/** Whole-word, accent-insensitive match against the blocked terms (brands of several words too). */
 export function isBlockedProduct(biz: BusinessSettings, text: string): boolean {
   if (!text) return false;
-  const words = new Set(normalizeForMatch(text).split(" "));
-  return biz.blockedProducts.terms.some((term) => words.has(normalizeForMatch(term)));
+  const said = ` ${normalizeForMatch(text)} `;
+  return biz.blockedProducts.terms.some((term) => {
+    const t = normalizeForMatch(term);
+    return !!t && said.includes(` ${t} `);
+  });
 }

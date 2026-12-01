@@ -111,6 +111,16 @@ const PRICE_QUESTION_PHRASES = [
   'cuanto estan',
 ];
 
+// Nov 30: "Precio", "Precio quintal", "Precio con el envío", "ayúdeme con
+// el precio a color", "¿cómo sale por galón?" got no answer.
+const PRICE_PATTERNS = [
+  /^((y|ok|listo|hola|si|por favor|veci) )*((el|los|su|sus|que|q) )?(precios?|costos?|valor)( (por favor|porfa|veci|gracias))*$/,
+  /^((y|ok|listo) )?(el |los |su )?(precios?|costos?) (por|del?|con|al|unitario|quintal|caja|docena|galon|saco|paquete|total|y)\b/,
+  /\b(ayud[ae]me|ayudenme|ayude|ayudar|indi(que|queme|car|carme)|confirm(e|eme|ar|arme)|dig[ae]|digame|decir|decirme|deme|darme|sabe|saber|averiguar|consultar|necesito|quiero|quisiera)\b.{0,20}\b(precios?|costos?)\b/,
+  /\bcuanto\b.{0,25}\b(envio|delivery|domicilio|flete|carrera)\b/,
+  /\b(a )?como sale\b/,
+];
+
 function normalize(text: string): string {
   return ` ${text
     .toLowerCase()
@@ -124,5 +134,6 @@ function normalize(text: string): string {
 /** True when the customer's message is asking for a price/total rather than naming an item or answering a question. */
 export function isPriceQuestion(text: string): boolean {
   const normalized = normalize(text);
+  if (normalized.length <= 220 && PRICE_PATTERNS.some((p) => p.test(normalized.trim()))) return true;
   return PRICE_QUESTION_PHRASES.some((phrase) => normalized.includes(` ${phrase} `));
 }

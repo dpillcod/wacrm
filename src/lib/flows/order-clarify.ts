@@ -37,6 +37,8 @@ export interface ReviewResult {
   previousSearch: string;
   /** Search words per kept line ("" = no models to show), same order as `lines`. */
   search: string[];
+  /** Some lines were alcoholic drinks the business doesn't sell here; they're left out. */
+  liquor?: boolean;
 }
 
 export interface ApplyResult {
@@ -81,14 +83,17 @@ const REVIEW_TASK = `Tarea: revisa las líneas del pedido. Las preguntas cansan 
 - Si en la conversación anterior la tienda YA le preguntó al cliente sobre ese producto, NO vuelvas a preguntar: anota lo que haya dicho.
 - Nunca ofrezcas opciones absurdas ni de otra categoría (una chapa no es "para colgar"). No digas si lo tenemos o no.
 Si hay conversación anterior, úsala: una línea que solo da cantidad, empaque, tamaño o presentación ("1 funda grande", "2 cajas", "la de 3 litros", "de 5,5 kilos en polvo") se refiere al producto del que se venía hablando (tras preguntar por un detergente líquido, "5,5 kilos en polvo" es "detergente en polvo de 5,5 kilos", nunca "polvo de tiza" ni "canela en polvo"); escríbela con ese producto ("1 funda grande de comida Royal Canin Kitten para gato") y no la tomes como otro producto (ahí "funda" es el empaque, no una funda de basura).
-"Última línea anotada": si una línea nueva solo completa o corrige ESE producto (ej. "para dormitorio", "negra", "la de 1/2 pulgada", "y con instalación", "mejor 2"), NO la pongas como producto nuevo: pon "" en su posición y escribe en "previous" la última línea completa ya corregida (ej. "1 chapa para dormitorio negra (con instalación)"). Si no, "previous": null. "Con instalación" nunca se pierde: va entre paréntesis en el producto al que se refiere.
+"Última línea anotada": si una línea nueva solo completa o corrige ESE producto (ej. "para dormitorio", "para chova", "para la cocina", "negra", "la de 1/2 pulgada", "y con instalación", "mejor 2"), NO la pongas como producto nuevo: pon "" en su posición y escribe en "previous" la última línea completa ya corregida (ej. "1 chapa para dormitorio negra (con instalación)"). Si no, "previous": null. "Con instalación" nunca se pierde: va entre paréntesis en el producto al que se refiere.
+"fotos", "foto", "precio" o "valor" junto a un producto ("pistola de calor fotos") es lo que el cliente PIDE de él, no parte de su nombre: no lo escribas en la línea.
 Nombra siempre el producto en la pregunta. Si varias líneas necesitan pregunta, empieza con "Para anotar bien su pedido:" y pon una línea por producto con viñeta "•", máximo 2 productos.
 
 Si una línea NO es un producto (un comentario como "voy a pasar por la tienda", una aclaración como "no, gafas no", un saludo, una pregunta, un nombre de persona, un número de cédula, un correo o una dirección como "Bartolomé Serrano 161 y Simón Bolívar"), ponla como "" en su posición: no se anota.
 
 ${SEARCH_RULE}
 
-Formato: {"lines": ["línea 1", "línea 2"], "previous": "última línea corregida" o null, "previous_search": "palabras de búsqueda de esa línea corregida" o "", "question": "pregunta" o null, "search": ["palabras 1", ""]}
+"liquor": los números de las líneas que son bebidas alcohólicas, aunque solo digan la marca (cervezas, vinos, whisky, ron, "Old Time", "Grants", "Switch"…); [] si no hay. NO cuentan el alcohol antiséptico, la cerveza sin alcohol, el vinagre ni la levadura.
+
+Formato: {"lines": ["línea 1", "línea 2"], "previous": "última línea corregida" o null, "previous_search": "palabras de búsqueda de esa línea corregida" o "", "question": "pregunta" o null, "search": ["palabras 1", ""], "liquor": []}
 "lines" y "search" deben tener una entrada por cada línea recibida, en el mismo orden ("" para las que no son productos).`;
 
 const APPLY_TASK = `Tarea: al cliente se le hizo una pregunta sobre su pedido y respondió. Reescribe las líneas incorporando lo que respondió. Si la respuesta no aclara algo, deja esa línea como estaba. Si en la respuesta pide productos nuevos, agrégalos como líneas nuevas al final. "Con instalación" va entre paréntesis en el producto al que se refiere. No hagas más preguntas.
@@ -161,13 +166,17 @@ function cleanLines(value: unknown): string[] | null {
  * line — a response that drops or merges lines could silently lose an
  * item, so it's rejected (caller keeps the original lines).
  */
-export function parseReviewResponse(raw: string, inputCount: number): ReviewResult | null {
+export function parseReviewResponse(raw: string, inputCount: number, dropLiquor = false): ReviewResult | null {
   const json = extractJson(raw);
   if (!json || !Array.isArray(json.lines)) return null;
   // One entry per input line; "" marks a line that isn't a product
   // (a comment, a clarification) — dropped, not lost by accident.
   const positioned = (json.lines as unknown[]).map((l) => (typeof l === "string" ? l.replace(/\s+/g, " ").trim() : null));
   if (positioned.length !== inputCount || positioned.some((l) => l === null)) return null;
+  const liquorLines = dropLiquor && Array.isArray(json.liquor)
+    ? (json.liquor as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= inputCount)
+    : [];
+  for (const n of liquorLines) positioned[n - 1] = "";
   const searches = searchesFor(json.search, inputCount);
   const lines = positioned.filter((l): l is string => !!l);
   const search = searches.filter((_, i) => !!positioned[i]);
@@ -176,7 +185,14 @@ export function parseReviewResponse(raw: string, inputCount: number): ReviewResu
   const previous =
     typeof json.previous === "string" && json.previous.trim() ? json.previous.replace(/\s+/g, " ").trim() : null;
   const previousSearch = previous ? searchesFor([json.previous_search], 1)[0] : "";
-  return { lines, question, previous, previousSearch, search };
+  return {
+    lines,
+    question: liquorLines.length > 0 && lines.length === 0 ? null : question,
+    previous,
+    previousSearch,
+    search,
+    ...(liquorLines.length > 0 ? { liquor: true } : {}),
+  };
 }
 
 /** An answer may add items but must not lose any. */
@@ -285,7 +301,8 @@ export async function reviewOrderLines(
         .map((_, i) => `${i + 1}. ${hints[i].map((h) => h.name).join(" | ") || "(sin referencias)"}`)
         .join("\n");
     const raw = await callModel(db, config, accountId, conversationId, await instructions(db, accountId, REVIEW_TASK), content);
-    return parseReviewResponse(raw, lines.length);
+    const biz = await loadBusinessSettings(db, accountId);
+    return parseReviewResponse(raw, lines.length, biz.blockedProducts.terms.length > 0);
   } catch (err) {
     console.error("[order-clarify] review failed:", err);
     return null;

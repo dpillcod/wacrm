@@ -47,7 +47,22 @@ import { decideFallback, resolveFallbackPolicy } from "./fallback";
 import { pickCrossSellSuggestion } from "../ai/cross-sell";
 import { installableLine, listAsksInstallation } from "./install-offer";
 import { modelOptionsNote } from "./model-options";
+import { isAckText } from "./ack-words";
 import { needsAnswer } from "./unanswered-alerts";
+import {
+  alertPromisedPerson,
+  isRefundOrComplaint,
+  keepWaitingText,
+  loadOpenPromise,
+  markAnnounced,
+  PRICE_ASKED_TEXT,
+  promisesPerson,
+  sameProduct,
+  STILL_WAITING_TEXT,
+  webProductInquiry,
+  whenAnswered,
+  withoutPromise,
+} from "./person-promise";
 import { humanIsAttending, loadHumanState, watchCustomerWaiting } from "./human-pause";
 import {
   retrieveCatalogProducts,
@@ -82,7 +97,7 @@ import { updateWooOrder } from "../woocommerce/client";
 import { classifyFirstMessage, readImage, transcribeAudio, type ImageReading } from "../ai/media-understanding";
 import { isPurchaseOnly, nextGuideStep, purchaseItemFrom, type GuideAnswer } from "./service-guide";
 import { localToUtc, remindAppointmentOnInbound, syncDealCalendar } from "../calendar/appointments";
-import { acceptOfferedProduct, answerInFlow, looksLikeQuestion, recentMessages } from "./question-answer";
+import { acceptOfferedProduct, answerInFlow, looksLikeQuestion, recentMessages, tiresCustomer } from "./question-answer";
 import { nextOpeningPhrase } from "./store-policy";
 import { createOrderLinkToken, orderLinkUrl } from "../catalog/order-link";
 import { keepCatalogLines, money, totalLine } from "../catalog/order-lines";
@@ -311,7 +326,7 @@ export function outOfRangeOption(
 const GREETING_WORDS = new Set([
   "hola", "ola", "holi", "buenas", "buenos", "buena", "buen", "dia", "dias", "tardes", "noches",
   "saludos", "hello", "hi", "que", "tal", "como", "esta", "estas", "señorita", "senorita", "amigo",
-  "amiga", "tarde", "tarded", "noche", "estan", "veci", "vecino", "vecina", "joven",
+  "amiga", "tarde", "tarded", "noche", "feliz", "estan", "veci", "vecino", "vecina", "joven",
 ]);
 
 /** "hola", "buenas tardes", "hola que tal" — a greeting and nothing else. */
@@ -346,15 +361,6 @@ export function isListApproval(text: string): boolean {
     /^(confirmo|confirmado|enviel[oa]|mandel[oa]|envie nomas|mande nomas)( (por ?favor|porfa|gracias|veci))*$/.test(t);
 }
 
-const ACK_ONLY = new Set([
-  "si", "sii", "sip", "ok", "oki", "okey", "okay", "vale", "bueno", "bien", "perfecto", "dale",
-  "claro", "gracias", "muchas gracias", "ok gracias", "si gracias", "listo gracias", "de acuerdo",
-  "entendido", "ya", "aja", "mmm", "listo", "ya termine", "eso", "👍",
-  // A nudge's "▶️ Continuar" typed out, or "sigamos".
-  "continuar", "continuemos", "seguir", "sigamos", "siga", "sigo",
-  "si por favor", "si porfa", "si porfavor", "ok por favor", "claro que si", "si claro", "esta bien", "ok esta bien",
-]);
-
 /** "Cualquiera", "el que tenga", "el más barato": the note for the last line, or null. */
 export function anyModelNote(text: string): string | null {
   const t = normalizeForMatch(text);
@@ -367,8 +373,7 @@ export function anyModelNote(text: string): string | null {
 
 /** A bare acknowledgement ("sí", "ok", "gracias") — never an order line. */
 export function isAckOnly(text: string): boolean {
-  const said = normalizeForMatch(text);
-  return said === "" ? /^\s*(👍|👌|🙏|🙂|😊)+\s*$/u.test(text) : ACK_ONLY.has(said);
+  return isAckText(text);
 }
 
 /** "Quiero hablar con un asesor / una persona / alguien". */
@@ -473,7 +478,8 @@ export function offeredLine(text: string, product: string): string {
 export function bigQuantityLine(text: string): string | null {
   for (const line of text.split("\n")) {
     const m = normalizeForMatch(line).match(/^(\d+(?:[.,]\d+)?)\s*([a-z]+)?/);
-    if (!m) continue;
+    // "200 o 220": sizes, not units.
+    if (!m || /^\d+( (o|u|a|y))? \d+( [a-z]{1,3})?$/.test(normalizeForMatch(line))) continue;
     const qty = Number(m[1].replace(",", "."));
     // Weights and small measures run high without being a big order.
     if (qty >= 50 && !/^(g|gr|grs|gramos?|ml|cc|cm|mm|centimetros?|milimetros?|onzas?|oz|mililitros?)$/.test(m[2] ?? "")) {
@@ -554,7 +560,7 @@ export function isSharedLocation(text: string): boolean {
 export function isVendorPitch(text: string): boolean {
   const t = normalizeForMatch(text);
   return t.split(" ").length >= 6 &&
-    /\b(les compartimos|les ofrecemos|ofrecemos nuestros|ofrecerles|nuestros (equipos|productos|servicios) en venta|equipos en venta|propuesta (comercial|de auspicio|de patrocinio)|auspicio|patrocinio|nuestros servicios de|somos (una )?(empresa|distribuidora|importadora|agencia)|soy (asesor|ejecutivo|ejecutiva|representante) (comercial|de ventas)|quisiera ofrecerles|quiero ofrecerles|(queria|quisiera|quiero|queremos) (contarles|presentarles|comentarles)|les (presento|presentamos|escribo de parte)|estamos (probando|ofreciendo|lanzando)|asistente (virtual|de ia|con ia)|chatbot|agendar una (demo|reunion|llamada)|una demo)\b/.test(t);
+    /\b(les compartimos|les ofrecemos|ofrecemos nuestros|ofrecerles|nuestros (equipos|productos|servicios) en venta|equipos en venta|propuesta (comercial|de auspicio|de patrocinio)|auspicio|patrocinio|nuestros servicios de|somos (una )?(empresa|distribuidora|importadora|agencia)|soy (asesor|ejecutivo|ejecutiva|representante) (comercial|de ventas)|quisiera ofrecerles|quiero ofrecerles|(queria|quisiera|quiero|queremos) (contarles|presentarles|comentarles)|les (presento|presentamos|escribo de parte)|estamos (probando|ofreciendo|lanzando)|asistente (virtual|de ia|con ia)|chatbot|agendar una (demo|reunion|llamada)|una demo|somos (fabricantes|exportadores|productores|proveedores|mayoristas)|fabricantes y exportadores|puedo suministrar|podemos suministrar)\b/.test(t);
 }
 
 /** "Muéstreme los que tiene", "¿qué modelos hay?" without a question mark: show the catalog. */
@@ -565,6 +571,40 @@ export function isShowMeRequest(text: string): boolean {
   if (/\b(tiene|tienes|tienen|enviar|enviarme|envie|envieme|mande|mandar|mandarme|pasar|pasarme|pase|ver|pido|regala|regaleme|hay)\b.{0,25}\b(fotos|fotitos|imagenes|fotografias)\b/.test(t)) return true;
   return t.length <= 80 &&
     /\b(muestreme|muestrame|muestre|muestreme|me muestra|me muesta|muetreme|mandeme fotos|envieme fotos|mande fotos|fotos de los|los que tiene|los q tiene|que opciones tiene|que modelos tiene|ver el catalogo|ver catalogo|ver los productos)\b/.test(t);
+}
+
+/** A product asked about from the web: one line, and the order opens with it on offer. Null when this chat can't take it. */
+async function answerWebProduct(
+  db: AdminClient,
+  input: DispatchInboundInput & { isFirstInboundMessage: boolean },
+  product: string,
+): Promise<DispatchInboundResult | null> {
+  const biz = await bizOf(db, input.accountId);
+  const flow = await findDefaultEntryFlow(db, input.accountId);
+  if (!flow?.entry_node_id) return null;
+  const run = await loadActiveRunForContact(db, input.accountId, input.contactId);
+  if (run ? run.flow_id !== flow.id : !(await botOwnsConversation(db, input.conversationId))) return null;
+  const chat = {
+    accountId: input.accountId,
+    userId: input.userId,
+    conversationId: input.conversationId,
+    contactId: input.contactId,
+  };
+  if (isBlockedProduct(biz, product)) {
+    await engineSendText({ ...chat, text: biz.blockedProducts.reply });
+    return { consumed: true, flow_run_id: run?.id, outcome: "no_match" };
+  }
+  // "ARROZ MIL UNO DE 5LB" → "Arroz mil uno de 5lb": not shouted.
+  const name = product === product.toUpperCase() ? product[0] + product.slice(1).toLowerCase() : product;
+  await engineSendText({ ...chat, text: `¡Hola! 😊 Con gusto le ayudo con *${name}*. ¿Cuántos necesita?` });
+  if (run) {
+    await saveVars(db, run, { ...run.vars, __offered_product: name });
+    return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
+  }
+  return startNewRun(db, flow, input, await loadAllNodes(db, flow.id), {
+    silent: true,
+    vars: { __offered_product: name },
+  });
 }
 
 /**
@@ -598,6 +638,8 @@ export function shopKeywordOf(biz: Pick<BusinessSettings, "shopName" | "shopButt
 /** "¿Me puede enviar una foto del modelo?", "mándeme fotito de esa": a picture of what they're asking about. */
 export function isPhotoOfProductRequest(text: string): boolean {
   const t = normalizeForMatch(text);
+  // "Pistola de calor fotos" (Nov 30): the product, then what they want of it.
+  if (/^[a-z][a-z ]{2,40} (foto|fotos|fotito|fotitos)( por favor| porfa)?$/.test(t) && !/\b(para|de|imprim\w*|revelar|tamano|marco|album|papel|mi|mis|la|las|le|les|adjunto) (foto|fotos)\b|\bimprim/.test(t)) return true;
   return t.split(" ").length <= 20 &&
     /\b(enviar|enviarme|envie|envieme|mande|mandar|mandarme|mandeme|pasar|pasarme|pase|paseme|ver|tiene|tienen|regala|regaleme|puede|podria)\b.{0,25}\b(foto|fotos|fotito|fotitos|imagen|imagenes|fotografia)\b/.test(t) &&
     !/\b(catalogo|todos los productos|toda la tienda)\b/.test(t);
@@ -609,6 +651,13 @@ export function isUrgentAvailability(text: string): boolean {
   return t.split(" ").length <= 25 &&
     (/\b(dispone|disponen|tiene|tienen|tendra|tendran|hay)\b.{0,30}\b(ahora|hoy|en este momento|ahorita|ya mismo)\b/.test(t) ||
       /\blo (necesito|ocupo|requiero) (para )?(hoy|ya|urgente|ahorita|ahora)\b/.test(t));
+}
+
+/** "Mañana la estoy visitando", "ahorita paso por ahí": they'll come to the store. */
+export function isComingToStore(text: string): boolean {
+  const t = normalizeForMatch(text);
+  return t.split(" ").length <= 25 && !/[?¿]/.test(text) &&
+    /\b(manana|hoy|ahora|ahorita|luego|despues|mas tarde|en la tarde|el (lunes|martes|miercoles|jueves|viernes|sabado|domingo))\b.{0,25}\b(visitando|visito|visitare|paso (por|a ver|viendo|personalmente)|pasare|pasando|me acerco|me acercare|voy (a ver|personalmente|para alla|por alla|a la tienda))\b/.test(t);
 }
 
 /** "Corregir", "✏️ Corregir" typed (or a stale button) while writing the list. */
@@ -1021,6 +1070,33 @@ async function sendButtonsAndSuspend(
   return { outcome: "advanced", node_key: node.node_key };
 }
 
+/**
+ * The same introduction button reached this customer lately and they only
+ * said hello: the greeting is enough. Asking for it ("menú", "catálogo")
+ * always shows it.
+ */
+async function introSeenLately(db: AdminClient, conversationId: string, hours: number, text: string): Promise<boolean> {
+  const { data: last } = await db
+    .from("messages")
+    .select("content_text")
+    .eq("conversation_id", conversationId)
+    .eq("sender_type", "customer")
+    .order("created_at", { ascending: false })
+    .limit(1);
+  const said = ((last as { content_text: string | null }[] | null) ?? [])[0]?.content_text ?? "";
+  if (!isPlainGreeting(said)) return false;
+  const { data } = await db
+    .from("messages")
+    .select("content_text")
+    .eq("conversation_id", conversationId)
+    .eq("sender_type", "bot")
+    .eq("content_type", "interactive")
+    .neq("status", "failed")
+    .gte("created_at", new Date(Date.now() - hours * 3_600_000).toISOString())
+    .limit(100);
+  return ((data as { content_text: string | null }[] | null) ?? []).some((m) => (m.content_text ?? "").trim() === text.trim());
+}
+
 /** A list's intro_cta: the link button first, or just its text when the link isn't usable or the send fails. */
 async function sendIntroCta(
   db: AdminClient,
@@ -1030,6 +1106,7 @@ async function sendIntroCta(
 ): Promise<void> {
   const text = interpolateVars(cta.text, run.vars);
   if (!text.trim()) return;
+  if (cta.every_hours && run.conversation_id && (await introSeenLately(db, run.conversation_id, cta.every_hours, text))) return;
   const url = interpolateVarsForUrl(cta.url, run.vars);
   if (/^https:\/\/[^\s/]+/.test(url)) {
     try {
@@ -1355,7 +1432,11 @@ function interpolateVars(template: string, vars: Record<string, unknown>): strin
  * Apologies and notices said once per half hour. Never menus, buttons,
  * questions or answers: asking again must always get a reply.
  */
-const ONCE_REASONS = new Set(["list_edit_escalated", "waiting_complaint", "list_handed_over", "list_ack_hint", "human_request_alerted"]);
+const ONCE_REASONS = new Set([
+  "list_edit_escalated", "waiting_complaint", "list_handed_over", "list_ack_hint", "human_request_alerted",
+  // After the order is sent the customer hears each of these once, not after every message.
+  "after_handoff_note", "total_pending", "after_handoff_reply", "greeting_after_order", "keep_waiting",
+]);
 
 async function sendEngineText(
   db: AdminClient,
@@ -2005,7 +2086,11 @@ async function startOrderFromFirstMessage(
   if (!(await botOwnsConversation(db, input.conversationId))) return null;
   const defaultFlow = await findDefaultEntryFlow(db, input.accountId);
   if (!defaultFlow?.entry_node_id) return null;
-  const route = await classifyFirstMessage(db, input.accountId, input.conversationId, input.message.text);
+  let route = await classifyFirstMessage(db, input.accountId, input.conversationId, input.message.text);
+  // The AI didn't answer (Nov 30: a clear question got only the
+  // greeting): a question is still a question.
+  if (!route) route = await classifyFirstMessage(db, input.accountId, input.conversationId, input.message.text);
+  if (!route && looksLikeQuestion(input.message.text)) route = { intent: "question", lines: [] };
   // "Buenas tardes, ¿tendrá garbanzo?": a direct answer (catalog +
   // the business's own information), no menu. A product question opens
   // the order quietly, so "sí, 2 libras" writes it down.
@@ -2020,7 +2105,24 @@ async function startOrderFromFirstMessage(
     ) {
       return { consumed: true, outcome: "no_match" };
     }
+    // No answer (AI down): a person takes it, never the menu.
+    if (!answer && !route.lines.length && looksLikeQuestion(input.message.text)) {
+      await passToPerson(db, input, input.message.text);
+      return { consumed: true, outcome: "no_match" };
+    }
     if (answer) {
+      // A person is already on the way: only what's new is said.
+      const promisedAt = promisesPerson(answer.reply) && !answer.product
+        ? await loadOpenPromise(db, input.conversationId)
+        : null;
+      if (promisedAt !== null) {
+        const rest = withoutPromise(answer.reply);
+        if (!rest) {
+          await keepWaitingChat(db, input, input.message.text, promisedAt);
+          return { consumed: true, outcome: "no_match" };
+        }
+        answer.reply = rest;
+      }
       await engineSendText({
         accountId: input.accountId,
         userId: input.userId,
@@ -2028,6 +2130,9 @@ async function startOrderFromFirstMessage(
         contactId: input.contactId,
         text: answer.reply,
       });
+      if (promisesPerson(answer.reply)) {
+        await alertPromisedPerson(db, { ...input, said: input.message.text });
+      }
       if (answer.product) {
         const nodes = await loadAllNodes(db, defaultFlow.id);
         // "Perfecto, anotamos comida para perro…" (Nov 12, Majo): the
@@ -2094,6 +2199,62 @@ async function startOrderFromFirstMessage(
     if (run && early) await sendEngineText(db, run, run.current_node_key, early.reply, "profile_outside_registration");
   }
   return started;
+}
+
+interface ChatRef {
+  accountId: string;
+  userId: string;
+  conversationId: string;
+  contactId: string;
+}
+
+/** One line to the customer and an alert to the team: a person answers this. */
+async function passToPerson(db: AdminClient, chat: ChatRef, said: string): Promise<void> {
+  const biz = await bizOf(db, chat.accountId);
+  await alertPromisedPerson(db, { accountId: chat.accountId, conversationId: chat.conversationId, contactId: chat.contactId, said });
+  await engineSendText({
+    accountId: chat.accountId,
+    userId: chat.userId,
+    conversationId: chat.conversationId,
+    contactId: chat.contactId,
+    text: `Ya le pregunto a un compañero; le escribe ${whenAnswered(biz)} 🙂`,
+  }).catch((err) => console.error("[flows] pass to person failed:", err));
+}
+
+/** keepWaiting with no bot run open. */
+async function keepWaitingChat(db: AdminClient, chat: ChatRef, said: string, promisedAt: number): Promise<void> {
+  await alertPromisedPerson(db, { accountId: chat.accountId, conversationId: chat.conversationId, contactId: chat.contactId, said });
+  // The first time they ask the price always gets its own answer.
+  let text = PRICE_ASKED_TEXT;
+  if (!isPriceQuestion(said) || (await botSaidRecently(db, chat.conversationId, text))) text = keepWaitingText(promisedAt);
+  if (await botSaidRecently(db, chat.conversationId, text)) return;
+  await engineSendText({
+    accountId: chat.accountId,
+    userId: chat.userId,
+    conversationId: chat.conversationId,
+    contactId: chat.contactId,
+    text,
+  }).catch((err) => console.error("[flows] keep waiting failed:", err));
+}
+
+/**
+ * The customer writes again while a person is on the way: the team is
+ * alerted again (at most every 10 min) and the customer gets one short
+ * line per half hour — never the same promise over and over. False when
+ * nothing is open (the caller answers normally).
+ */
+async function keepWaiting(db: AdminClient, run: FlowRunRow, nodeKey: string | null, said: string): Promise<boolean> {
+  if (!run.conversation_id || !run.contact_id) return false;
+  const promisedAt = await loadOpenPromise(db, run.conversation_id);
+  if (promisedAt === null) return false;
+  await alertPromisedPerson(db, {
+    accountId: run.account_id,
+    conversationId: run.conversation_id,
+    contactId: run.contact_id,
+    said,
+  });
+  await sendEngineText(db, run, nodeKey, keepWaitingText(promisedAt), "keep_waiting");
+  return true;
 }
 
 /**
@@ -2823,6 +2984,35 @@ async function handleNudgeReply(
  * code (see catalog/order-lines.ts); the customer's note is added as
  * typed lines.
  */
+/** Hands a started web order to the team through its flow's own handoff. False when there's nothing to hand over. */
+async function passWebOrderToTeam(db: AdminClient, run: FlowRunRow): Promise<boolean> {
+  if (!run.vars.order_id || !run.current_node_key) return false;
+  const nodes = await loadAllNodes(db, run.flow_id);
+  const current = nodes.get(run.current_node_key);
+  const cfg = current?.config as { silent?: boolean; var_key?: string } | undefined;
+  // Still waiting for the buyer's first message: nothing done yet.
+  if (!current || (current.node_type === "collect_input" && cfg?.silent)) return false;
+  const seen = new Set<string>();
+  const queue = [current.node_key];
+  while (queue.length) {
+    const node = nodes.get(queue.shift()!);
+    if (!node || seen.has(node.node_key)) continue;
+    seen.add(node.node_key);
+    if (node.node_type === "handoff") {
+      if (cfg?.var_key && !run.vars[cfg.var_key]) {
+        await saveVars(db, run, { ...run.vars, [cfg.var_key]: "(pendiente: el cliente aún no lo envía)" });
+      }
+      await executeHandoff(db, run, node);
+      return true;
+    }
+    const c = node.config as { next_node_key?: string; true_next?: string; false_next?: string; buttons?: { next_node_key?: string }[] };
+    for (const next of [c.next_node_key, c.true_next, c.false_next, ...(c.buttons ?? []).map((b) => b.next_node_key)]) {
+      if (next) queue.push(next);
+    }
+  }
+  return false;
+}
+
 export async function receiveCatalogOrder(args: {
   accountId: string;
   contactId: string;
@@ -2848,7 +3038,9 @@ export async function receiveCatalogOrder(args: {
 
   let run = await loadActiveRunForContact(db, args.accountId, args.contactId);
   if (run && run.flow_id !== flow.id) {
-    await endRun(db, run.id, "timed_out", "catalog_order");
+    // A web order half-way (Nov 30: waiting for its receipt) goes to the
+    // team as it is, instead of being dropped for the new list.
+    if (!(await passWebOrderToTeam(db, run))) await endRun(db, run.id, "timed_out", "catalog_order");
     run = null;
   }
   if (!run) {
@@ -3046,6 +3238,11 @@ async function sendCartReminder(db: AdminClient, cart: StoredCart): Promise<bool
   // Claim it first, so the timer and the cron never both send it.
   if (!(await markCartReminded(db, cart))) return false;
   if (!windowOpen || units === 0) return false;
+  // A person has this chat (Nov 30: reminded 30 min after "un asesor le
+  // escribirá", with nobody answering): no reminders on top of that.
+  if (!(await botOwnsConversation(db, cart.conversationId))) return false;
+  if (await humanIsAttending(db, cart.accountId, cart.conversationId)) return false;
+  if ((await loadOpenPromise(db, cart.conversationId)) !== null) return false;
   await engineSendInteractiveButtons({
     accountId: cart.accountId,
     userId,
@@ -3231,6 +3428,20 @@ async function personIsOnIt(db: AdminClient, run: FlowRunRow): Promise<boolean> 
   return !!run.conversation_id && (await teamRecentlyActive(db, run.account_id, run.conversation_id));
 }
 
+/** The customer's latest order or request passed to the team in the last day. */
+async function recentHandedOffOrder(db: AdminClient, accountId: string, contactId: string): Promise<FlowRunRow | null> {
+  const { data } = await db
+    .from("flow_runs")
+    .select("*")
+    .eq("account_id", accountId)
+    .eq("contact_id", contactId)
+    .eq("status", "handed_off")
+    .gte("ended_at", new Date(Date.now() - 24 * 3_600_000).toISOString())
+    .order("ended_at", { ascending: false })
+    .limit(1);
+  return ((data as FlowRunRow[] | null) ?? [])[0] ?? null;
+}
+
 /** "Buenas tardes" right after placing an order: its status instead of the menu. */
 async function greetAfterRecentOrder(db: AdminClient, input: DispatchInboundInput): Promise<DispatchInboundResult | null> {
   const { data } = await db
@@ -3250,7 +3461,7 @@ async function greetAfterRecentOrder(db: AdminClient, input: DispatchInboundInpu
     db,
     run,
     null,
-    `¡Hola${name}! 👋 Su pedido N° ${ref} ya está con nuestro asesor; le escribirá por aquí en breve 🙂\n\nSi necesita algo más, escriba *menú*.`,
+    `¡Hola${name}! 👋 Su pedido N° ${ref} ya lo tiene mi compañero; le escribe ${whenAnswered(await bizOf(db, input.accountId))} 🙂`,
     "greeting_after_order",
   );
   return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -3260,7 +3471,7 @@ async function greetAfterRecentOrder(db: AdminClient, input: DispatchInboundInpu
 export function isWaitingComplaint(text: string): boolean {
   const t = normalizeForMatch(text);
   return t.length <= 160 &&
-    /\b(no (me )?(responde|responden|contesta|contestan|atiende|atienden|escribe|escriben)|nadie (me )?(responde|contesta|atiende)|sigo esperando|estoy esperando|todavia espero|aun espero|hasta cuando|cuanto (mas|tiempo) (tengo que )?esperar|ya (paso|pasaron) (mucho|una hora|media hora)|me (dejaron|dejan) esperando|no hay respuesta)\b/.test(t);
+    /\b(no (me )?(responde|responden|contesta|contestan|atiende|atienden|escribe|escriben)|nadie (me )?(responde|contesta|atiende)|sigo esperando|estoy esperando|todavia espero|aun espero|hasta cuando|cuanto (mas|tiempo) (tengo que )?esperar|ya (paso|pasaron) (mucho|una hora|media hora)|me (dejaron|dejan) esperando|no hay respuesta|lo (mas|antes) (pronto|posible|rapido)( posible)?|mas rapido|mejor voy|para ir mejor)\b/.test(t);
 }
 
 /** "Está mal", "no está correcto", "la lista está mal" — a complaint, not an edit. */
@@ -3466,6 +3677,7 @@ async function alertNewConversation(db: AdminClient, input: DispatchInboundInput
     body: preview ? `"${preview}"` : "Empezó una conversación.",
   });
   if (biz.newConversationAlert === "whatsapp") {
+    markAnnounced(input.conversationId);
     await notifyStaffOfHandoff(db, {
       accountId: input.accountId,
       contactName: name,
@@ -3761,6 +3973,39 @@ async function dispatchInboundToFlowsInner(
       }
     }
 
+    // "Necesito la devolución de mi dinero", "¿dónde pongo mi queja?"
+    // (Nov 30: filed as an indication for the order, four times): urgent,
+    // unless the bot is already asking for it (the complaint step).
+    if (input.message.kind === "text" && isRefundOrComplaint(input.message.text)) {
+      const running = await loadActiveRunForContact(db, input.accountId, input.contactId);
+      const node = running?.current_node_key ? await loadNode(db, running.flow_id, running.current_node_key) : null;
+      const collect = node?.node_type === "collect_input" ? (node.config as { edit_list_var?: string; append?: boolean; silent?: boolean; accept?: string }) : null;
+      if (!collect || collect.edit_list_var || collect.append || collect.accept) {
+        const biz = await bizOf(db, input.accountId);
+        await alertPromisedPerson(db, { ...input, said: input.message.text }, "complaint");
+        const call = biz.callCenterPhone ? ` Si prefiere, llámenos al *${biz.callCenterPhone}*.` : "";
+        const reply = `Lamento lo ocurrido 🙏 Ya le avisé con urgencia a mi compañero para que revise su caso; le escribe ${whenAnswered(biz)}.${call}`;
+        if (!(await botSaidRecently(db, input.conversationId, reply))) {
+          await engineSendText({
+            accountId: input.accountId,
+            userId: input.userId,
+            conversationId: input.conversationId,
+            contactId: input.contactId,
+            text: reply,
+          }).catch((err) => console.error("[flows] complaint reply failed:", err));
+        }
+        return { consumed: true, flow_run_id: running?.id, outcome: "no_match" };
+      }
+    }
+
+    // The web's product chat button ("Necesito más información sobre
+    // TROMPO … /product/…"): name it and ask how many — directly.
+    if (input.message.kind === "text") {
+      const product = webProductInquiry(input.message.text);
+      const asked = product ? await answerWebProduct(db, input, product) : null;
+      if (asked) return asked;
+    }
+
     // "Llámenme" / "¿me pueden llamar?": urgent alert to the team — unless
     // the bot is waiting for typed input (a complaint can say "llámenme").
     if (input.message.kind === "text" && isCallRequest(input.message.text)) {
@@ -3913,6 +4158,25 @@ async function dispatchInboundToFlowsInner(
     if (input.message.kind === "image") {
       const biz = await bizOf(db, input.accountId);
       const caption = input.message.caption;
+      // A payment receipt for an order already with the team (Nov 30: a
+      // transfer nobody noticed): read it and tell them.
+      if (biz.aiFeatures.readImages && !(await botOwnsConversation(db, input.conversationId))) {
+        const order = await recentHandedOffOrder(db, input.accountId, input.contactId);
+        const reading = order
+          ? await readImage(db, input.accountId, input.conversationId, input.message.media_url, caption)
+          : null;
+        if (order && reading?.kind === "receipt") {
+          await acknowledgeReceipt(db, input, reading, order);
+          return { consumed: true, flow_run_id: order.id, outcome: "no_match" };
+        }
+        if (order && !(await humanHasTakenOver(db, order))) {
+          await notifyTeamInApp(db, order, null, {
+            title: orderTitle(order, "📷 Foto de un cliente"),
+            body: "El cliente envió una foto después de su pedido. Revísela en la conversación.",
+          });
+        }
+        return { consumed: false, outcome: "no_match" };
+      }
       if (documentJustReceived(input.conversationId) && (await botOwnsConversation(db, input.conversationId))) {
         await acknowledgeDocument(db, input, null);
         return { consumed: true, outcome: "no_match" };
@@ -3952,7 +4216,7 @@ async function dispatchInboundToFlowsInner(
             userId: input.userId,
             conversationId: input.conversationId,
             contactId: input.contactId,
-            text: "📷 ¡Gracias por la foto! Se la paso a una persona de nuestro equipo para que le ayude; le escribirá por aquí en breve 🙂",
+            text: `📷 Se la paso a mi compañero; le escribe ${whenAnswered(biz)} 🙂`,
           });
           await notifyAccountInApp(db, {
             accountId: input.accountId,
@@ -4103,7 +4367,7 @@ async function dispatchInboundToFlowsInner(
         conversationId: input.conversationId,
         contactId: input.contactId,
         text: order
-          ? `📍 ¡Gracias! Le pasé su ubicación al asesor de su pedido${ref ? ` N° ${ref}` : ""} 🙂`
+          ? "📍 ¡Gracias! Se la paso a mi compañero para el envío 🙂"
           : "📍 ¡Gracias! Guardé su ubicación para el envío. ¿Qué productos necesita? Escríbamelos 🙂",
       });
       return { consumed: true, outcome: "no_match" };
@@ -4136,7 +4400,7 @@ async function dispatchInboundToFlowsInner(
         userId: input.userId,
         conversationId: input.conversationId,
         contactId: input.contactId,
-        text: `${seasonal ? `${seasonal.reply}\n\n` : ""}Con gusto 🙂 Le pido a una persona de nuestro equipo que le prepare la cotización; le escribirá por aquí en breve. Si ya tiene la lista o las cantidades, puede enviárnosla por aquí.`,
+        text: `${seasonal ? `${seasonal.reply}\n\n` : ""}Con gusto 🙂 Mi compañero le prepara la cotización; le escribe ${whenAnswered(await bizOf(db, input.accountId))}. Si tiene la lista o las cantidades, envíemelas por aquí.`,
       });
       const { data: contact } = await db.from("contacts").select("name, phone").eq("id", input.contactId).maybeSingle();
       const c = contact as { name?: string | null; phone?: string | null } | null;
@@ -4157,6 +4421,27 @@ async function dispatchInboundToFlowsInner(
         conversationId: input.conversationId,
       }).catch(() => null);
       return { consumed: true, outcome: "no_match" };
+    }
+    // "Ayúdeme con el precio", "lo más pronto, si no voy" (Nov 30, a book
+    // to print: asked three times, the AI kept explaining): a person's
+    // call — the bot has no prices.
+    if (
+      input.message.kind === "text" &&
+      (isPriceQuestion(input.message.text) || isWaitingComplaint(input.message.text)) &&
+      (await botOwnsConversation(db, input.conversationId))
+    ) {
+      const promisedAt = await loadOpenPromise(db, input.conversationId);
+      if (promisedAt !== null) {
+        await keepWaitingChat(db, input, input.message.text, promisedAt);
+        return { consumed: true, outcome: "no_match" };
+      }
+      const flow = isPriceQuestion(input.message.text) ? await findDefaultEntryFlow(db, input.accountId) : null;
+      if (flow?.entry_node_id) {
+        const nodes = await loadAllNodes(db, flow.id);
+        const started = await startNewRun(db, flow, input, nodes, { silent: true });
+        const run = started.flow_run_id ? await loadRun(db, started.flow_run_id) : null;
+        if (run) return handleReplyForActiveRun(db, run, input.message, nodes);
+      }
     }
     // A campaign word ("canasta") as the first message: the campaign's answer.
     if (input.message.kind === "text" && (await botOwnsConversation(db, input.conversationId))) {
@@ -4388,9 +4673,13 @@ async function clarifyCapturedBatch(
   const previousLine = listLines.length > lines.length ? listLines[listLines.length - lines.length - 1] : "";
   const review = await reviewOrderLines(db, run.account_id, run.conversation_id, lines as string[], recent, previousLine);
   if (!review) return false;
+  // Alcohol by its brand ("50 Old Time", Nov 30): left out, and said once.
+  if (review.liquor) {
+    await sendEngineText(db, run, node.node_key, (await bizOf(db, run.account_id)).blockedProducts.reply, "alcohol_declined");
+  }
   // Questions tire customers: two per order at most, the advisor sees the rest.
   const asked = typeof run.vars.__clarify_asked === "number" ? run.vars.__clarify_asked : 0;
-  if (asked >= MAX_CLARIFY_QUESTIONS) review.question = null;
+  if (asked >= MAX_CLARIFY_QUESTIONS || (review.question && tiresCustomer(review.question))) review.question = null;
   // A question about a line the model also blanked out: keep the line
   // ("1 chapa" + "¿para dormitorio, baño…?" must not lose the chapa).
   if (review.question && review.lines.length === 0) {
@@ -4417,13 +4706,13 @@ async function clarifyCapturedBatch(
     // way) gets no reply, anything else is asked for the products —
     // never "Escríbame el *siguiente* producto" with none written down.
     const listEmpty = !String(cleared[cfg.var_key] ?? "").trim();
-    if (listEmpty && (lines as string[]).join(" ").trim().split(/\s+/).length <= 2) return true;
+    if (review.liquor || (listEmpty && (lines as string[]).join(" ").trim().split(/\s+/).length <= 2)) return true;
     await sendEngineText(
       db,
       run,
       node.node_key,
       listEmpty
-        ? "👍 Escríbame qué productos necesita, o envíe una *foto* de su lista o un *audio* 🙂"
+        ? "¿Qué producto necesita? 🙂"
         : (await bizOf(db, run.account_id)).texts.orderAck,
       "not_an_order_line",
     );
@@ -5308,6 +5597,7 @@ async function humanHasTakenOver(db: AdminClient, run: FlowRunRow): Promise<bool
     .select("id", { count: "exact", head: true })
     .eq("conversation_id", run.conversation_id)
     .eq("sender_type", "agent")
+    .neq("status", "failed")
     .gt("created_at", run.ended_at ?? run.started_at);
   return (count ?? 0) > 0;
 }
@@ -5485,7 +5775,7 @@ async function alertCustomerWaiting(
   if (now - lastReply < 2 * 60_000) return;
   const latest = (await loadRun(db, run.id)) ?? run;
   await saveVars(db, latest, { ...latest.vars, __waiting_reply_at: new Date(now).toISOString() });
-  await sendEngineText(db, run, null, "Disculpe la demora 🙏 Ya avisé otra vez a nuestro equipo, con prioridad; le escriben por aquí enseguida.", "waiting_complaint");
+  await sendEngineText(db, run, null, STILL_WAITING_TEXT, "waiting_complaint");
 }
 
 /** "En efectivo", "por transferencia", "con tarjeta" (a short message): how the customer will pay, or null. */
@@ -5515,11 +5805,9 @@ async function sendCatalogButton(
   const biz = await bizOf(db, run.account_id);
   lead = lead.replaceAll("{catalogo}", `*${biz.shopName}*`);
   withLink = withLink.replaceAll("{catalogo}", `*${biz.shopName}*`);
-  // Sent a moment ago: point to it instead of a second identical button.
-  const lastAt = typeof run.vars.__catalog_button_at === "string" ? new Date(run.vars.__catalog_button_at).getTime() : 0;
-  if (Date.now() - lastAt < 15 * 60_000) {
-    const pointer = `👆 Toque el botón *${biz.shopButton.replace(/^[^\p{L}\p{N}]+/u, "")}* de arriba: ahí ve fotos y precios. Si prefiere, escriba *asesor* y una persona le envía opciones 🙂`;
-    await sendEngineText(db, run, nodeKey, lead.startsWith("Con gusto") ? pointer : `${lead}\n\n${pointer}`, reason);
+  // The customer already has that button: just the answer, no second advert.
+  if (await catalogButtonShownLately(db, run, biz)) {
+    await sendEngineText(db, run, nodeKey, lead, reason);
     return;
   }
   const link = run.contact_id && run.conversation_id
@@ -5546,6 +5834,22 @@ async function sendCatalogButton(
     }
   }
   await sendEngineText(db, run, nodeKey, lead, reason);
+}
+
+/** The catalog button reached this chat in the last day. */
+async function catalogButtonShownLately(db: AdminClient, run: FlowRunRow, biz: BusinessSettings): Promise<boolean> {
+  const word = normalizeForMatch(biz.shopName);
+  if (!run.conversation_id || !word) return false;
+  const { data } = await db
+    .from("messages")
+    .select("content_text")
+    .eq("conversation_id", run.conversation_id)
+    .eq("sender_type", "bot")
+    .eq("content_type", "interactive")
+    .neq("status", "failed")
+    .gte("created_at", new Date(Date.now() - 24 * 3_600_000).toISOString())
+    .limit(100);
+  return ((data as { content_text: string | null }[] | null) ?? []).some((m) => normalizeForMatch(m.content_text ?? "").includes(word));
 }
 
 /** The picture the flow's own catalog button carries (a send_cta_url node with catalog_link), if any. */
@@ -5676,12 +5980,29 @@ async function replyAfterHandoff(
       run,
       null,
       payment
-        ? `✅ Anotado: pagará ${payment}. Se lo pasé al asesor de su pedido${ref ? ` ${ref}` : ""} 🙂`
+        ? `✅ Anotado: pagará ${payment} 🙂`
         : ref
-          ? `✅ Le pasé su indicación al asesor de su pedido ${ref} 🙂`
-          : "✅ Le pasé su consulta al asesor; le responde por aquí en breve 🙂",
+          ? "✅ Anotado, se lo paso a mi compañero 🙂"
+          : `Se lo paso a mi compañero; le responde ${whenAnswered(await bizOf(db, input.accountId))} 🙂`,
       payment ? "after_handoff_payment" : "after_handoff_note",
     );
+    return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
+  }
+  // "¿Me puede tener listo el pedido para retirar?" (Nov 30): the team
+  // must see it, whatever the customer is told.
+  if (looksLikeQuestion(said) && !isPlainGreeting(said) && !(await humanHasTakenOver(db, run))) {
+    await notifyTeamInApp(db, run, null, {
+      title: orderTitle(run, "💬 Pregunta del cliente"),
+      body: `${ref ? `Pedido ${ref}: ` : ""}"${said.slice(0, 300)}"`,
+    });
+    const answer = isGeneralQuestion(said)
+      ? await answerInFlow(db, input.accountId, input.conversationId, said, "other")
+      : null;
+    if (answer && !answer.product && !promisesPerson(answer.reply)) {
+      await sendEngineText(db, run, null, answer.reply, "question_answered");
+    } else if (!(await keepWaiting(db, run, null, said))) {
+      await sendEngineText(db, run, null, `Se lo paso a mi compañero; le responde ${whenAnswered(await bizOf(db, input.accountId))} 🙂`, "after_handoff_note");
+    }
     return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
   }
   const lastAck = typeof run.vars.__after_handoff_ack_at === "string"
@@ -6807,7 +7128,7 @@ async function handleReplyForActiveRun(
         run,
         currentNode.node_key,
         asks
-          ? `📷 ¡Gracias por la foto!${guess ? ` Parece ser: *${guess}*.` : ""} Se la paso a una persona de nuestro equipo para que le confirme si lo tenemos; le escribirá por aquí en breve 🙂`
+          ? `📷 ${guess ? `¿Es *${guess}*? ` : ""}Le pregunto a mi compañero si lo tenemos; le escribe ${whenAnswered(bizForRules)} 🙂`
           : bizForRules.texts.photoNotUnderstood,
         asks ? "photo_question" : "photo_not_understood",
       );
@@ -6819,6 +7140,21 @@ async function handleReplyForActiveRun(
     const photos = typeof run.vars[photoVar] === "string" ? `${run.vars[photoVar]}\n` : "";
     await saveVars(db, run, { ...run.vars, [photoVar]: `${photos}${message.media_url}` });
     message = linesAsOrder(lines, message.meta_message_id);
+  }
+  // A photo in front of the list to confirm: a receipt is a receipt;
+  // anything else is for a person — never the same list again.
+  if (message.kind === "image" && !capturesOrderList && currentTextFallback?.edit_list_var) {
+    const chat = { accountId: run.account_id, userId: run.user_id, contactId: run.contact_id!, conversationId: run.conversation_id! };
+    const reading = bizForRules.aiFeatures.readImages
+      ? await readImage(db, run.account_id, run.conversation_id, message.media_url, message.caption)
+      : null;
+    if (reading?.kind === "receipt") {
+      await acknowledgeReceipt(db, { ...chat, message }, reading, run);
+    } else {
+      await alertTeamOfTrouble(db, run, "photo_question", `📷 ${message.caption ?? "(foto sin texto)"}`);
+      await sendEngineText(db, run, currentNode.node_key, `📷 Se la paso a mi compañero; le escribe ${whenAnswered(bizForRules)} 🙂`, "photo_question");
+    }
+    return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
   }
   // A voice note, or a long sentence naming several things ("deme dos
   // litros de leche y un paquete de arroz"), becomes one line per product
@@ -6843,7 +7179,7 @@ async function handleReplyForActiveRun(
   // → "Sí, lo manejamos, ¿se lo anoto?"): "sí, 10 metros" writes it down.
   const offered = typeof run.vars.__offered_product === "string" ? run.vars.__offered_product : null;
   if (offered && message.kind === "text") {
-    const vars = { ...run.vars };
+    const vars: Record<string, unknown> = { ...run.vars, __last_offered: offered };
     delete vars.__offered_product;
     await saveVars(db, run, vars);
     // "Necesito 6 paquetes" counts like "6 paquetes".
@@ -6868,7 +7204,7 @@ async function handleReplyForActiveRun(
       run,
       currentNode.node_key,
       capturesOrderList
-        ? `📍 ¡Gracias! Guardé su ubicación para el envío.\n\n${listed ? "¿Algo más para su lista? Escríbalo, o toque *Ya terminé*." : "¿Qué productos necesita? Escríbamelos 🙂"}`
+        ? `📍 ¡Gracias! Guardé su ubicación para el envío.\n\n${listed ? "¿Algo más?" : "¿Qué productos necesita? Escríbamelos 🙂"}`
         : "📍 ¡Gracias! Guardé su ubicación para el envío 🙂",
       "location_saved",
     );
@@ -6888,7 +7224,7 @@ async function handleReplyForActiveRun(
       db,
       run,
       currentNode.node_key,
-      `🚚 Anotado: entrega ${destination.note}.${destination.outside ? " El costo del envío se lo confirma un asesor 🙂" : ""}\n\n${listed ? "¿Algo más para su lista? Escríbalo, o toque *Ya terminé*." : "¿Qué productos necesita? Escríbamelos 🙂"}`,
+      `🚚 Anotado: entrega ${destination.note}.${destination.outside ? " El costo del envío se lo confirma un asesor 🙂" : ""}\n\n${listed ? "¿Algo más?" : "¿Qué productos necesita? Escríbamelos 🙂"}`,
       "delivery_noted",
     );
     return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -6918,6 +7254,19 @@ async function handleReplyForActiveRun(
     return { consumed: true, flow_run_id: run.id, outcome: "completed" };
   }
 
+  // Asked something else instead of answering the bot's question ("Pistola
+  // de calor fotos", "¿qué precio tiene?"): that comes first; the line
+  // stays as written.
+  if (
+    message.kind === "text" &&
+    run.vars.__pending_clarification &&
+    (isPriceQuestion(message.text) || isPhotoOfProductRequest(message.text) || isHumanRequest(message.text))
+  ) {
+    const vars = { ...run.vars };
+    delete vars.__pending_clarification;
+    await saveVars(db, run, vars);
+  }
+
   // Before the question answerer: "¿hay alguna persona que me atienda?"
   // and "¿cuál es el precio?" while ordering go to a person — the bot
   // can't do either (no prices by design), the team can.
@@ -6937,7 +7286,7 @@ async function handleReplyForActiveRun(
         db,
         run,
         currentNode.node_key,
-        "Con gusto 🙂 Ya le aviso a una persona de nuestro equipo; le escribirá por aquí en breve. Lo que lleva anotado queda guardado.",
+        `Claro 🙂 Ya le aviso a un compañero; le escribe ${whenAnswered(bizForRules)}.`,
         "human_request_alerted",
       );
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -6975,8 +7324,8 @@ async function handleReplyForActiveRun(
         run,
         currentNode.node_key,
         quoteOnly
-          ? "💲 Con gusto: le envío su lista a nuestro equipo para que le prepare la cotización; le escribe por aquí 🙂"
-          : "💲 Con gusto: le envío su pedido a nuestro equipo para que le confirme disponibilidad y precio 🙂",
+          ? "Ya le paso su lista a mi compañero para que le prepare la cotización 🙂"
+          : "Ya le paso su lista a mi compañero para que le dé el precio 🙂",
         quoteOnly ? "quote_sends_order" : "price_sends_order",
       );
       return handleReplyForActiveRun(
@@ -7006,6 +7355,11 @@ async function handleReplyForActiveRun(
         nodes,
       );
     }
+    // "No, gracias, mañana la visito para saber los precios" (Nov 30).
+    if (isComingToStore(message.text)) {
+      await sendEngineText(db, run, currentNode.node_key, "¡Claro, le esperamos! 🙂", "coming_to_store");
+      return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
+    }
     if (isPriceQuestion(message.text)) {
       // "Las 100 unidades, ¿qué valor tendrían?" (Nov 12): the quantity
       // goes on the line just written, then a person quotes.
@@ -7026,15 +7380,25 @@ async function handleReplyForActiveRun(
         await saveVars(db, run, { ...run.vars, [listKey]: list, [`${listKey}_numbered`]: numberLines(list), [`${listKey}_last`]: lines.at(-1) });
         if (bigQuantityLine(lines[lines.length - 1])) await alertTeamOfTrouble(db, run, "big_order", lines[lines.length - 1]);
       }
+      // "El costo de 200 trompos" (Nov 30): a big sale asking its price.
+      const many = message.text.match(/\b(\d{2,4})\s+\p{L}{4,}/u);
+      if (many && bigQuantityLine(many[0])) await alertTeamOfTrouble(db, run, "big_order", message.text);
+      // Asked again while nobody has written: the team hears it again,
+      // the customer doesn't get the same answer again.
+      const asked = Array.isArray(run.vars.__trouble_alerts) && run.vars.__trouble_alerts.includes("price_request");
+      if (asked && (await keepWaiting(db, run, currentNode.node_key, message.text))) {
+        return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
+      }
       await alertTeamOfTrouble(db, run, "price_request", message.text);
-      await sendCatalogButton(
-        db,
-        run,
-        currentNode.node_key,
-        "💲 Le pido a una persona de nuestro equipo que le confirme el precio por aquí en breve 🙂",
-        "💲 Le pido a una persona de nuestro equipo que le confirme el precio por aquí en breve 🙂\n\nMientras tanto, en {catalogo} puede ver fotos y precios 👇",
-        "price_request_alerted",
-      );
+      const delivery = /\b(envio|delivery|domicilio|flete|carrera)\b/.test(normalizeForMatch(message.text));
+      const lead = delivery
+        ? `Ya le pido a un compañero el valor del envío; le escribe ${whenAnswered(bizForRules)} 🙂${run.vars.delivery_location ? "" : "\nSi me manda su *ubicación* 📍, se lo calcula más rápido."}`
+        : `${/^(hola|buen[oa]s?)\b/i.test(message.text.trim()) && Date.now() - new Date(run.started_at).getTime() < 10_000 ? `¡${String(run.vars.saludo ?? "Hola")}! ` : ""}Ya le pido el precio a un compañero; le escribe ${whenAnswered(bizForRules)} 🙂`;
+      if (delivery || many || run.vars.order_id) {
+        await sendEngineText(db, run, currentNode.node_key, lead, "price_request_alerted");
+      } else {
+        await sendCatalogButton(db, run, currentNode.node_key, lead, `${lead}\n\nEn {catalogo} también hay fotos y precios 👇`, "price_request_alerted");
+      }
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
     }
     // "¿Dispone en este momento? Lo necesito hoy": only a person can say.
@@ -7045,7 +7409,7 @@ async function handleReplyForActiveRun(
         db,
         run,
         currentNode.node_key,
-        `Le pido a una persona de nuestro equipo que le confirme si lo tenemos para hoy; le escribe por aquí en breve 🙂${atRegistration ? "\nMientras tanto, envíeme su nombre completo y su cédula para dejar listo su pedido." : ""}`,
+        `Ya le pregunto a un compañero si lo tenemos para hoy; le escribe ${whenAnswered(bizForRules)} 🙂${atRegistration ? "\nMientras tanto, envíeme su nombre completo y su cédula para dejar listo su pedido." : ""}`,
         "availability_alerted",
       );
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -7078,7 +7442,7 @@ async function handleReplyForActiveRun(
     !run.vars.__pending_list_answer &&
     !run.vars.__pending_disambiguation &&
     !isShowMeRequest(message.text) &&
-    !(isPhotoOfProductRequest(message.text) && (runHoldsList(run) || typeof run.vars.__offered_product === "string")) &&
+    !(isPhotoOfProductRequest(message.text) && (runHoldsList(run) || !!offered)) &&
     looksLikeQuestion(message.text)
   ) {
     const flow = await loadFlow(db, run.flow_id);
@@ -7094,7 +7458,29 @@ async function handleReplyForActiveRun(
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
     }
     if (answer) {
+      // Nothing new to say but "a colleague will tell you", again: one short line instead.
+      const about = typeof run.vars.__promised_about === "string" ? run.vars.__promised_about : "";
+      if (
+        promisesPerson(answer.reply) &&
+        !(answer.product && claimsWrittenDown(answer.reply)) &&
+        (!answer.product || sameProduct(answer.product, about) || sameProduct(answer.product, String(run.vars.__last_offered ?? ""))) &&
+        (await loadOpenPromise(db, run.conversation_id!)) !== null
+      ) {
+        const rest = withoutPromise(answer.reply);
+        if (rest) await sendEngineText(db, run, currentNode.node_key, rest, "question_answered");
+        else await keepWaiting(db, run, currentNode.node_key, message.text);
+        return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
+      }
       await sendEngineText(db, run, currentNode.node_key, answer.reply, "question_answered");
+      if (promisesPerson(answer.reply) && run.conversation_id && run.contact_id) {
+        await saveVars(db, run, { ...run.vars, __promised_about: answer.product ?? "" });
+        await alertPromisedPerson(db, {
+          accountId: run.account_id,
+          conversationId: run.conversation_id,
+          contactId: run.contact_id,
+          said: message.text,
+        });
+      }
       // "Le anoto el pedido: 200 sacos de cemento Holcim" (Nov 12, Sharon):
       // said, so done — the line goes on the list now.
       if (answer.product && capturesOrderList && claimsWrittenDown(answer.reply)) {
@@ -7128,7 +7514,7 @@ async function handleReplyForActiveRun(
         db,
         run,
         currentNode.node_key,
-        "Con gusto 🙂 Le pido a una persona de nuestro equipo que le prepare la cotización formal; le escribirá por aquí en breve.",
+        `Con gusto 🙂 Mi compañero le prepara la cotización; le escribe ${whenAnswered(bizForRules)}.`,
         "formal_quote",
       );
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -7141,18 +7527,28 @@ async function handleReplyForActiveRun(
     // "¿Me puede enviar una foto del modelo que dispone?" about a product
     // already in the conversation (Nov 12, borlas): a person sends it —
     // the bot can't, and the web may not have it.
+    // Also when the catalog button is already in the chat: they'd
+    // rather get the photos here.
+    const photoTail = /\b(foto|fotos|fotito|fotitos)( por favor| porfa)?$/.test(normalizeForMatch(message.text));
     if (
-      isPhotoOfProductRequest(message.text) &&
-      (runHoldsList(run) || typeof run.vars.__offered_product === "string") &&
+      ((isPhotoOfProductRequest(message.text) && (runHoldsList(run) || !!offered || photoTail)) ||
+        (isShowMeRequest(message.text) && (await catalogButtonShownLately(db, run, bizForRules)))) &&
       run.contact_id &&
       run.conversation_id
     ) {
+      if (
+        Array.isArray(run.vars.__trouble_alerts) &&
+        run.vars.__trouble_alerts.includes("photo_request") &&
+        (await keepWaiting(db, run, currentNode.node_key, message.text))
+      ) {
+        return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
+      }
       await alertTeamOfTrouble(db, run, "photo_request", message.text);
       await sendEngineText(
         db,
         run,
         currentNode.node_key,
-        "📷 Con gusto 🙂 Le pido a una persona de nuestro equipo que le envíe fotos de los modelos que tenemos; le escribe por aquí en breve.",
+        `📷 Ya le pido las fotos a un compañero; le escribe ${whenAnswered(bizForRules)} 🙂`,
         "photo_request_alerted",
       );
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -7166,7 +7562,7 @@ async function handleReplyForActiveRun(
         run,
         currentNode.node_key,
         "Con gusto 🙂 Escriba *asesor* y una persona de nuestro equipo le envía opciones por aquí.",
-        "🛍️ En {catalogo} ve los productos con fotos y precios, y su pedido llega a este chat 👇\n\nSi prefiere, escriba *asesor* y una persona le envía opciones por aquí 🙂",
+        "En {catalogo} están las fotos y los precios 👇 Si prefiere que se las mande un compañero, escriba *asesor* 🙂",
         "show_catalog",
       );
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -7185,7 +7581,7 @@ async function handleReplyForActiveRun(
         db,
         run,
         currentNode.node_key,
-        `📝 *Su lista hasta ahora:*\n\n${numbered}\n\nSi quiere agregar algo, escríbamelo; si ya está, escriba *listo* 🙂`,
+        `📝 *Su lista hasta ahora:*\n\n${numbered}\n\n¿Algo más? Si ya está, escriba *listo* 🙂`,
         "list_read_back",
       );
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -7199,7 +7595,7 @@ async function handleReplyForActiveRun(
       lines[lines.length - 1] = withQuantity(lines[lines.length - 1], fix);
       const list = lines.join("\n");
       await saveVars(db, run, { ...run.vars, [listVar]: list, [`${listVar}_numbered`]: numberLines(list), [`${listVar}_last`]: lines.at(-1) });
-      await sendEngineText(db, run, currentNode.node_key, `Corregido ✅ ${lines.at(-1)}\n\n¿Algo más? Escríbalo, o escriba *listo* 🙂`, "quantity_corrected");
+      await sendEngineText(db, run, currentNode.node_key, `Corregido ✅ ${lines.at(-1)}\n¿Algo más?`, "quantity_corrected");
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
     }
     // "Cualquiera" after the models or a "¿qué tipo?" (Nov 11): any will
@@ -7214,7 +7610,7 @@ async function handleReplyForActiveRun(
         db,
         run,
         currentNode.node_key,
-        `Anotado ✅ ${lines.at(-1)}\nEl asesor le escoge uno 🙂\n\n¿Algo más? Escríbalo, o escriba *listo* 🙂`,
+        `Anotado ✅ ${lines.at(-1)} ¿Algo más?`,
         "any_model",
       );
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -7238,7 +7634,7 @@ async function handleReplyForActiveRun(
         db,
         run,
         currentNode.node_key,
-        "Con gusto 🙂 Ya le aviso a una persona de nuestro equipo; le escribirá por aquí en breve. Lo que lleva anotado queda guardado.",
+        `Claro 🙂 Ya le aviso a un compañero; le escribe ${whenAnswered(bizForRules)}.`,
         "human_request_alerted",
       );
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
@@ -7249,7 +7645,7 @@ async function handleReplyForActiveRun(
       const lastAt = typeof run.vars.__ack_after_alert_at === "string" ? new Date(run.vars.__ack_after_alert_at).getTime() : 0;
       if (/gracias/.test(normalizeForMatch(message.text)) && Date.now() - lastAt > 10 * 60_000) {
         await saveVars(db, run, { ...run.vars, __ack_after_alert_at: new Date().toISOString() });
-        await sendEngineText(db, run, currentNode.node_key, "Con gusto 🙂 Una persona de nuestro equipo le escribe por aquí en breve.", "ack_after_alert");
+        await sendEngineText(db, run, currentNode.node_key, "¡Con gusto! 🙂", "ack_after_alert");
       }
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
     }
@@ -7261,14 +7657,16 @@ async function handleReplyForActiveRun(
         db,
         run,
         currentNode.node_key,
-        "💲 Entendido: se la paso como *cotización* 🙂\n\n¿Algo más para su lista? Escríbalo, o toque *Ya terminé*.",
+        "Listo, se la paso como *cotización* 🙂 ¿Algo más?",
         "quote_only_noted",
       );
       return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
     }
     // "Gracias" with nothing on the list is a goodbye, not "next product".
     const nothingYet = !(typeof run.vars[listVar] === "string" && (run.vars[listVar] as string).trim());
-    const reply = isAckOnly(message.text)
+    const reply = isAckOnly(message.text) && isRegistrationAsk(nodes, currentNode.node_key)
+        ? "Solo me falta saber a nombre de quién hago la factura. Si no la necesita, escriba *consumidor final* 🙂"
+        : isAckOnly(message.text)
         ? nothingYet && /gracias/.test(normalizeForMatch(message.text)) ? bizForRules.texts.thanksReply : bizForRules.texts.orderAck
         : null;
     if (reply) {
@@ -7397,7 +7795,7 @@ async function handleReplyForActiveRun(
     !run.vars.__pending_list_answer &&
     isAckOnly(message.text)
   ) {
-    await sendEngineText(db, run, currentNode.node_key, "🙂 Si su lista está bien, toque *✅ Confirmar pedido* para enviarla. Si quiere cambiar algo, escríbamelo.", "list_ack_hint");
+    await sendEngineText(db, run, currentNode.node_key, "🙂 ¿Le envío su pedido así? Toque *✅ Confirmar pedido*.", "list_ack_hint");
     return { consumed: true, flow_run_id: run.id, outcome: "no_match" };
   }
   // The website's chat button sends "Necesito más información sobre
@@ -7420,6 +7818,25 @@ async function handleReplyForActiveRun(
   if (pendingClarification) {
     const restVars: Record<string, unknown> = { ...run.vars };
     delete restVars.__pending_clarification;
+    // "Listo", "nada más" instead of an answer: they're done — the line
+    // stays as written and the order moves on.
+    const nextNode = nodes.get(pendingClarification.next_node_key);
+    // ("No" answers the question.)
+    const done =
+      message.kind === "text" && nextNode?.node_type === "send_buttons" && normalizeForMatch(message.text) !== "no"
+        ? optionByText(nextNode, message.text)
+        : null;
+    if (done && nextNode && message.kind === "text") {
+      await saveVars(db, run, restVars);
+      await advanceCurrentNodeKey(db, run.id, currentNode.node_key, nextNode.node_key);
+      const moved = { ...run, vars: restVars, current_node_key: nextNode.node_key };
+      return handleReplyForActiveRun(
+        db,
+        moved,
+        { kind: "interactive_reply", reply_id: done.reply_id, reply_title: message.text, meta_message_id: `${message.meta_message_id}#done` },
+        nodes,
+      );
+    }
     if (message.kind === "text" && message.text.trim()) {
       const answer = message.text.trim();
       const answered = await applyClarificationAnswer(
@@ -7784,6 +8201,7 @@ async function handleReplyForActiveRun(
           conversationId: run.conversation_id!,
           contactId: run.contact_id!,
           text:
+            interpolateVars(cfg.reprompt_text ?? "", run.vars).trim() ||
             interpolateVars(cfg.prompt_text ?? "", run.vars).trim() ||
             (await bizOf(db, run.account_id)).texts.captureFailed,
         });

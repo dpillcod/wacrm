@@ -88,6 +88,12 @@ export interface SendMessageParams {
   /** Structured payload for `messageType === 'interactive'`. */
   interactivePayload?: InteractiveMessagePayload | null;
   replyToMessageId?: string | null;
+  /**
+   * Sent by another system (public API), not typed by a person: stored
+   * as a bot message, so it never counts as "someone from the team is
+   * attending this customer".
+   */
+  automated?: boolean;
 }
 
 export interface SendMessageResult {
@@ -201,6 +207,7 @@ export async function sendMessageToConversation(
     templateMessageParams,
     interactivePayload,
     replyToMessageId,
+    automated,
   } = params;
 
   if (!conversationId) {
@@ -515,7 +522,7 @@ export async function sendMessageToConversation(
     .from('messages')
     .insert({
       conversation_id: conversationId,
-      sender_type: 'agent',
+      sender_type: automated ? 'bot' : 'agent',
       content_type: messageType,
       content_text: interactiveBody ?? contentText ?? null,
       media_url: mediaUrl || null,

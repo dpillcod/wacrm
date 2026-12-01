@@ -148,6 +148,8 @@ export interface SendListNodeConfig {
     header_image_url?: string;
     /** Send it right after `text` (a separate, eye-catching message) instead of before. */
     after?: boolean;
+    /** Not again within these hours when the customer only says hello (0 / unset: always). */
+    every_hours?: number;
   };
 }
 
@@ -490,6 +492,8 @@ export interface CollectInputNodeConfig {
    * keep adding items or answer normally.
    */
   price_question_reply?: string;
+  /** Asked again with this (shorter) text when the reply isn't valid; unset: prompt_text again. */
+  reprompt_text?: string;
   /**
    * When set, an incoming reply that looks like a general "about the
    * business" question (see `lib/flows/general-question.ts` —

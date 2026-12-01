@@ -189,7 +189,7 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     expect(h.engineSendText).toHaveBeenCalledWith(
       expect.objectContaining({
         conversationId: 'conv-1',
-        text: expect.stringContaining('encargado'),
+        text: expect.stringContaining('le aviso a un compañero'),
       }),
     )
   })
@@ -209,7 +209,7 @@ describe('dispatchInboundToAiReply — handoff', () => {
     expect(h.engineSendText).toHaveBeenCalledWith(
       expect.objectContaining({
         conversationId: 'conv-1',
-        text: expect.stringContaining('encargado'),
+        text: expect.stringContaining('le aviso a un compañero'),
       }),
     )
     expect(h.state.rpcCalls).toHaveLength(0)

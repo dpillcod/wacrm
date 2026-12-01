@@ -86,6 +86,7 @@ export async function sweepUnansweredAlerts(db: SupabaseClient, now: Date = new 
       .select("id")
       .eq("conversation_id", conversationId)
       .eq("sender_type", "agent")
+      .neq("status", "failed")
       .gte("created_at", alert.created_at)
       .limit(1);
     if ((answered ?? []).length > 0) continue;
@@ -165,6 +166,7 @@ async function sweepEscalations(db: SupabaseClient, rows: AlertRow[], now: Date)
       .select("id")
       .eq("conversation_id", conversationId)
       .eq("sender_type", "agent")
+      .neq("status", "failed")
       .gte("created_at", alert.created_at)
       .limit(1);
     if ((answered ?? []).length > 0) continue;

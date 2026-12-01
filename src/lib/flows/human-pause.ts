@@ -11,6 +11,8 @@
  *   they served customers — and over the delivery drivers the staff wrote
  *   to first). The cashier no longer opens chats from the phone (Nov 25
  *   restriction), so a team message means a person is in the chat.
+ *   Automatic messages (sent through the public API: the web's "recibimos
+ *   su pedido") and failed ones are not a person (Nov 30).
  * - The pause lasts `humanPause.minutes` (Mi negocio) after the latest
  *   team message; a closed conversation ends it right away.
  * - Afterwards a greeting gets `texts.welcomeBack`, not the whole menu.
@@ -34,12 +36,13 @@ const WELCOME_BACK_WITHIN_MS = 12 * 3_600_000;
 export interface PauseMessage {
   sender_type: string;
   created_at: string;
+  status?: string | null;
 }
 
 /** The latest team message in the chat (ms), or null. Oldest-first input. */
 export function lastHumanReplyAt(messages: PauseMessage[]): number | null {
   let reply: number | null = null;
-  for (const m of messages) if (m.sender_type === "agent") reply = new Date(m.created_at).getTime();
+  for (const m of messages) if (m.sender_type === "agent" && m.status !== "failed") reply = new Date(m.created_at).getTime();
   return reply;
 }
 
@@ -63,7 +66,7 @@ export function humanStateOf(messages: PauseMessage[], now: number, pauseMinutes
 async function recentMessages(db: SupabaseClient, conversationId: string, sinceMs: number): Promise<PauseMessage[]> {
   const { data } = await db
     .from("messages")
-    .select("sender_type, created_at")
+    .select("sender_type, created_at, status")
     .eq("conversation_id", conversationId)
     .gte("created_at", new Date(sinceMs).toISOString())
     .order("created_at", { ascending: true })
@@ -118,6 +121,7 @@ async function answeredSince(db: SupabaseClient, conversationId: string, sinceIs
     .select("id")
     .eq("conversation_id", conversationId)
     .eq("sender_type", "agent")
+    .neq("status", "failed")
     .gt("created_at", sinceIso)
     .limit(1);
   return (data ?? []).length > 0;

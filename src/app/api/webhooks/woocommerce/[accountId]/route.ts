@@ -34,6 +34,7 @@ import crypto from "crypto";
 
 import { resolveConversationByPhone } from "@/lib/whatsapp/resolve-conversation";
 import { localPhone, toInternational } from "@/lib/whatsapp/phone-utils";
+import { isBlockedProduct } from "@/lib/flows/store-policy";
 import { loadBusinessSettings } from "@/lib/business/settings";
 import { SendMessageError } from "@/lib/whatsapp/send-message";
 import { catchUpWaitingRun, startFlowRunForExternalEvent } from "@/lib/flows/engine";
@@ -164,7 +165,8 @@ export async function POST(
   // Checkout phones are typed the local way ("0991234567"), which fails
   // E.164 validation — every such order used to be skipped silently.
   const rawPhone = order.billing?.phone;
-  const cc = (await loadBusinessSettings(db, accountId)).phoneCountryCode;
+  const biz = await loadBusinessSettings(db, accountId);
+  const cc = biz.phoneCountryCode;
   const phone = rawPhone ? toInternational(rawPhone, cc) : "";
   if (!phone) {
     console.error("[woocommerce webhook] order has no billing phone", {
@@ -224,6 +226,10 @@ export async function POST(
           // own contact_name carries a leading space for "¡Hola{{…}}!".
           customer_first_name: order.billing?.first_name?.trim() || "cliente",
           order_items_summary: itemsSummary,
+          // Products WhatsApp doesn't allow selling (Mi negocio → blocked
+          // products): the flow passes the order to a person instead of
+          // asking for a payment. Every item, not just the capped summary.
+          restricted_items: (order.line_items ?? []).some((li) => isBlockedProduct(biz, li.name ?? "")) ? "yes" : "no",
           ...(dealId ? { __deal_id: dealId } : {}),
         },
       },

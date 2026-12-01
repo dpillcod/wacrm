@@ -125,13 +125,16 @@ export function looksLikePersonName(line: string): boolean {
   });
 }
 
+// "Pedro Pérez a la orden": the courtesy isn't part of the name.
+const COURTESY = /\b(a (la|sus?) (orden|[oó]rdenes)|para servirle|(muchas )?gracias|por favor)\b/giu;
+
 /**
  * The customer's name among everything they typed while registering:
  * the name written next to the ID number wins (same line or the line
  * before it), then the last line that looks like a name.
  */
 export function pickName(lines: string[]): string {
-  const withoutIds = lines.map((l) => l.replace(EMAIL_ALL, " ").replace(LABELS, " "));
+  const withoutIds = lines.map((l) => l.replace(EMAIL_ALL, " ").replace(COURTESY, " ").replace(LABELS, " "));
   const hasId = withoutIds.map((l) => /\d[\d .-]{8,20}\d/.test(withoutCoordinates(l)));
   const candidates = withoutIds
     .map((l, i) => ({ i, raw: l.replace(ID_ALL, " ").trim() }))

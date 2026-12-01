@@ -23,8 +23,9 @@ import { loadBusinessSettings } from "../business/settings";
 import { campaignsForAi } from "../business/menu-promos";
 import { localDate } from "../business/seasonal-replies";
 import { businessIntro } from "./order-clarify";
-import { hoursInWords } from "./store-policy";
+import { hoursInWords, isBlockedProduct } from "./store-policy";
 import { productKey } from "./model-options";
+import { withoutFiller } from "./person-promise";
 
 const ANSWER_TIMEOUT_MS = 12_000;
 
@@ -120,6 +121,10 @@ export function acceptOfferedProduct(text: string, product: string): string | nu
   const packed = PACKAGED_QUANTITY.exec(rest);
   if (packed) return `${/^\d/.test(packed[1]) ? packed[1] : "1"} ${rest.slice(packed[1].length).trim().replace(/\s+de\s*$/i, "")} ${product}`;
   const quantity = /^\d+([.,]\d+)?\s*[a-záéíóúñ]*\.?\s*(de\s*)?$/i.test(rest) ? rest.replace(/\s*de\s*$/i, "") : "";
+  // "Para chova", "es para la cocina": what it's for, the same product.
+  if (/^(es |son |seria |sería )?para (?!llevar|hoy|ma[nñ]ana|ver|saber|cu[aá]ndo)\p{L}/iu.test(rest) && rest.split(/\s+/).length <= 6 && !/[?¿\d]/.test(text)) {
+    return `1 ${product} ${rest.replace(/^(es|son|seria)\s+/i, "").replace(/^P/, "p").replace(/[.!,]+$/, "").trim()}`;
+  }
   if (affirmative && !rest) return `1 ${product}`;
   if (quantity && (affirmative || /^\d/.test(rest))) return `${quantity} ${product}`;
   return null;
@@ -165,7 +170,28 @@ export function withoutStockClaim(reply: string): string {
   if (rest === reply) return reply;
   const tail = rest.trim();
   if (/asesor[a]? le confirma/i.test(tail)) return tail.charAt(0).toUpperCase() + tail.slice(1);
-  return `Un asesor le confirma si lo tenemos 🙂${tail ? ` ${tail}` : ""}`;
+  return `Un compañero le confirma si lo tenemos 🙂${tail && !/^¿cu[aá]nt[oa]s?\b/i.test(tail) ? ` ${tail}` : ""}`;
+}
+
+/** "No tenemos esencias… Un compañero le confirma": the list isn't complete, so only a person can say no. */
+export function withoutStockDenial(reply: string): string {
+  const parts = reply.split(/(?<=[.!?;])\s+/);
+  const kept = parts.filter((p) => !STOCK_DENIAL.test(p) || /https?:\/\//.test(p));
+  if (kept.length === parts.length) return reply;
+  const joined = kept.join(" ").trim();
+  const rest = joined.charAt(0).toUpperCase() + joined.slice(1);
+  return /compañer|asesor/i.test(rest) ? rest : `Un compañero le confirma si lo tenemos 🙂${rest ? ` ${rest}` : ""}`;
+}
+
+const STOCK_DENIAL = /\bno\s+(lo |la |los |las )?(tenemos|manejamos|contamos con|disponemos|veo|encuentro|tengo)\b/i;
+
+/**
+ * A bot question that says what we have ("tenemos de 140 y 200 g…") or
+ * don't, or runs on: not asked — the line stays as the customer wrote
+ * it and a person sees the rest.
+ */
+export function tiresCustomer(question: string): boolean {
+  return /\b(tenemos|manejamos|contamos con|disponemos)\b/i.test(question) || question.length > 220;
 }
 
 export function parseFlowAnswer(raw: string): FlowAnswer | null {
@@ -185,12 +211,34 @@ export function parseFlowAnswer(raw: string): FlowAnswer | null {
 }
 
 const SITUATION: Record<"menu" | "order" | "other", string> = {
-  menu: 'El cliente está viendo el menú. Al final invítalo en pocas palabras a escribir lo que necesita o elegir una opción (ej. "Si desea, escríbame lo que necesita y se lo anoto 🙂").',
-  order: 'El cliente está armando su lista de compras. Al final, en pocas palabras, invítalo a seguir (ej. "¿Qué más necesita?").',
+  menu: "El cliente recién escribe. Contesta solo lo que preguntó; no menciones menús ni opciones.",
+  order: "El cliente está armando su lista de compras. Contesta solo lo que preguntó y deja que siga.",
   other: "El cliente está en medio de otro paso; responde y deja que continúe.",
 };
 
-/** One short, grounded answer to a question asked mid-flow (see the module note). */
+/**
+ * What the customer wrote in a row just before this message ("¿qué arroz
+ * es mejor para restaurante?" · "precio quintal" · "que salga en
+ * pepas"): one idea sent in pieces, answered together.
+ */
+async function messageBurst(db: SupabaseClient, conversationId: string, current: string): Promise<string> {
+  const { data } = await db
+    .from("messages")
+    .select("sender_type, content_text, content_type")
+    .eq("conversation_id", conversationId)
+    .gte("created_at", new Date(Date.now() - 3 * 60_000).toISOString())
+    .order("created_at", { ascending: false })
+    .limit(6);
+  const before: string[] = [];
+  for (const m of (data ?? []) as { sender_type: string; content_text: string | null; content_type: string }[]) {
+    if (m.sender_type !== "customer") break;
+    if (m.content_type === "interactive" || !m.content_text?.trim()) continue;
+    before.unshift(m.content_text.trim().slice(0, 300));
+  }
+  if (before.at(-1) === current.trim().slice(0, 300)) before.pop();
+  return [...before, current.trim()].join("\n");
+}
+
 /** The conversation's last few messages before this one, oldest first. */
 export async function recentMessages(
   db: SupabaseClient,
@@ -228,6 +276,7 @@ async function talkedLately(db: SupabaseClient, conversationId: string, current:
   );
 }
 
+/** One short, grounded answer to a question asked mid-flow (see the module note). */
 export async function answerInFlow(
   db: SupabaseClient,
   accountId: string,
@@ -247,7 +296,8 @@ export async function answerInFlow(
   // plateadas" (not "gafas"), and the bot doesn't greet again mid-chat.
   const recent = conversationId ? await recentMessages(db, conversationId, question) : [];
   const previousAsk = [...recent].reverse().find((m) => m.who === "Cliente")?.text ?? "";
-  const searches = [productSearchText(question) || question];
+  const asked = conversationId ? await messageBurst(db, conversationId, question).catch(() => question) : question;
+  const searches = [productSearchText(asked) || asked];
   if (previousAsk && (productSearchText(question) || question).split(" ").length <= 4) {
     searches.unshift(`${productSearchText(previousAsk)} ${productSearchText(question)}`.trim());
   }
@@ -258,13 +308,16 @@ export async function answerInFlow(
   const greeted = conversationId ? await talkedLately(db, conversationId, question) : false;
   const system = [
     businessIntro(biz),
-    `Respondes por WhatsApp una pregunta de un cliente. Trata al cliente de "usted" (sin decir "usted" suelto como saludo: nada de "Buenas tardes, usted"); habla como una persona que atiende en una tienda de barrio${biz.city ? ` de ${biz.city}` : ""}: natural, sencilla y amable, sin sonar a robot ni a vendedor; breve (1 o 2 frases) y como mucho UNA pregunta. No ofrezcas productos que no pidió. Si el cliente escribe en inglés u otro idioma, responde en ese idioma.`,
+    `Respondes por WhatsApp una pregunta de un cliente. Trata al cliente de "usted" (sin decir "usted" suelto como saludo: nada de "Buenas tardes, usted"); habla como una persona que atiende en una tienda de barrio${biz.city ? ` de ${biz.city}` : ""}: natural, sencilla y amable, sin sonar a robot ni a vendedor. Ve directo a lo que preguntó, en 1 frase corta (2 como máximo), sin rodeos: nada de "Perfecto", "Entiendo", "Con mucho gusto" ni repetir lo que el cliente dijo. Como mucho UNA pregunta, y solo si hace falta para atenderlo; nunca preguntes "¿necesita algo más?" ni "¿qué más necesita?". No ofrezcas productos que no pidió ni repitas algo que la Tienda ya dijo en la conversación reciente. Si no entiendes una palabra, no preguntes qué significa: di que un compañero le ayuda. Si el cliente escribe en inglés u otro idioma, responde en ese idioma.`,
     `Reglas:
 - NUNCA des precios, rangos ni costos de envío: los confirma un asesor.
 - Usa solo la información del negocio y las referencias del catálogo de abajo; no inventes datos. Si no sabes, dilo y ofrece que un asesor lo confirme.
 - No ofrezcas servicios que no estén en la información del negocio (impresiones, copias, envíos especiales…): si preguntan por uno, di que un asesor le confirma. El "técnico a domicilio" es SOLO para trabajos en la casa del cliente (gasfitería, electricidad, pintura, reparaciones): nunca lo sugieras para otra cosa. "Ayudarme con unas cosas a domicilio", "unos artículos a domicilio", "me traen/mandan…" es pedir PRODUCTOS con entrega a domicilio: invita a escribir lo que necesita, sin mencionar al técnico.
 - Si el mensaje solo da presentación, tamaño o cantidad ("¿tendrá de 5,5 kilos en polvo?", "¿y la de 3 litros?"), se refiere al producto del que se venía hablando en la conversación reciente (ahí: detergente en polvo de 5,5 kilos). Nunca ofrezcas opciones de otra categoría (polvo de tiza, canela).
-- Si pregunta si tenemos un producto: di que sí lo manejamos SOLO si una referencia del catálogo es claramente ese producto (no algo con nombre parecido: "grillete" no es "grilón"); no prometas stock exacto. Si no está claro en las referencias, di con amabilidad que no lo ves en el catálogo pero que lo anotas para que el asesor confirme. En ambos casos ofrece anotarlo preguntando la cantidad — salvo que solo quiera saber si hay (para ir a la tienda, "solo consultar", "aún no deseo comprar"): entonces di que un compañero le confirma por aquí, sin ofrecer anotarlo.
+- Si pregunta si tenemos un producto: di que sí lo manejamos SOLO si una referencia del catálogo es claramente ese producto (no algo con nombre parecido: "grillete" no es "grilón"); no prometas stock exacto. Si lo tenemos, dilo y pregunta solo "¿Cuántos necesita?" (sin mencionar al asesor). Si no está claro en las referencias, di solo que un compañero le confirma si lo tenemos, sin preguntar nada. NUNCA digas que NO lo tenemos ni que no está en el catálogo (la lista no es completa); tampoco de un tamaño o presentación. Si solo quiere saber si hay (para ir a la tienda, "solo consultar", "aún no deseo comprar"), contesta sin preguntar la cantidad. Nunca digas que anotas algo: eso lo hace el sistema.
+- PROHIBIDO opinar o recomendar ("es de buena calidad", "es ideal para…", "el mejor es…"): si preguntan cuál es mejor, di solo que un compañero le recomienda.
+- Si el cliente mandó varios mensajes seguidos, son una sola idea: respóndelos juntos.
+- Si el cliente ya dijo para qué es el producto ("para chova", "para la cocina"), no se lo preguntes otra vez.
 - Si el producto tiene muchos modelos (una chapa, una llave, un foco, una pintura) y el cliente no dijo para qué es, haz UNA sola pregunta general con 2 o 3 opciones de uso o tipo (ej. "¿La chapa es para dormitorio, baño o puerta principal?"). Nunca preguntes color, marca, modelo ni medidas: eso lo ve el asesor.
 - "product": el producto por el que pregunta, nombre corto y claro (ej. "garbanzo", "timer digital"), SIEMPRE que pregunte por un producto, lo tengamos o no (si pregunta por varios, el primero). Si no pregunta por un producto, null.
 - "match": si dices que sí lo tenemos, el nombre EXACTO (copiado) de la referencia del catálogo que es ese producto; si no, null.${greeted ? "\n- No saludes: ya se saludó al cliente hace un momento." : ""}
@@ -286,7 +339,7 @@ ${biz.websiteUrl ? `- Página web: ${biz.websiteUrl}\n` : ""}${biz.customerInfo.
       apiKey: config.apiKey,
       model: config.model,
       systemPrompt: system,
-      messages: [{ role: "user" as const, content: question.slice(0, 1000) }],
+      messages: [{ role: "user" as const, content: asked.slice(0, 1200) }],
       timeoutMs: Math.min(aiRequestTimeoutMs(), ANSWER_TIMEOUT_MS),
     };
     const result = config.provider === "openai" ? await generateOpenAi(args) : await generateAnthropic(args);
@@ -300,12 +353,14 @@ ${biz.websiteUrl ? `- Página web: ${biz.websiteUrl}\n` : ""}${biz.customerInfo.
     });
     const answer = parseFlowAnswer(result.text);
     if (!answer) return null;
-    let reply = greeted ? withoutGreeting(answer.reply) : answer.reply;
+    let reply = withoutFiller(greeted ? withoutGreeting(answer.reply) : answer.reply);
     const names = hints.map((h) => h.name);
     const backed =
       (!!answer.match && names.some((n) => n.trim().toLowerCase() === answer.match!.toLowerCase())) ||
       (!!answer.product && catalogHasProduct(answer.product, names));
     if (answer.product && !backed) reply = withoutStockClaim(reply);
+    // (Liquor and gas are the business's own "no", not a stock one.)
+    if (answer.product && !isBlockedProduct(biz, `${asked} ${answer.product}`) && !/\bgas\b/i.test(asked)) reply = withoutStockDenial(reply);
     return { ...answer, reply };
   } catch (err) {
     console.error("[question-answer] failed:", err);

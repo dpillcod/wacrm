@@ -29,13 +29,13 @@ describe("chats of Nov 9", () => {
 
   it("drops a 'sí, tenemos' with nothing in the catalog behind it", () => {
     expect(withoutStockClaim("Sí, manejamos chapas. ¿Para dormitorio, baño o puerta principal?")).toBe(
-      "Un asesor le confirma si lo tenemos 🙂 ¿Para dormitorio, baño o puerta principal?",
+      "Un compañero le confirma si lo tenemos 🙂 ¿Para dormitorio, baño o puerta principal?",
     );
     expect(
       withoutStockClaim("Sí, manejamos adhesivos y pegamentos en general. ¿Cuál tipo necesita? Le anoto la cantidad y un asesor le confirma si lo tenemos 🙂"),
     ).toBe("¿Cuál tipo necesita? Le anoto la cantidad y un asesor le confirma si lo tenemos 🙂");
     expect(withoutStockClaim("¡Sí! Manejamos dulces de guayaba. ¿Cuántos necesita?")).toBe(
-      "Un asesor le confirma si lo tenemos 🙂 ¿Cuántos necesita?",
+      "Un compañero le confirma si lo tenemos 🙂",
     );
     expect(withoutStockClaim("No lo veo en el catálogo, pero se lo anoto.")).toBe("No lo veo en el catálogo, pero se lo anoto.");
   });
